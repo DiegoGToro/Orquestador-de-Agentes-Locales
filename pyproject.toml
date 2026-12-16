@@ -1,0 +1,17 @@
+[project]
+name = "orquestador-agentes-locales"
+version = "1.0.0"
+description = "Orquestador híbrido ligero: Gemini API como Arquitecto + Ollama local con adaptación dinámica a VRAM/RAM"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "httpx>=0.28.0",
+    "google-genai>=3.5.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gestor de Modelos IA • Gemini + Ollama 3GB VRAM</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261213f" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">⚡</div>
+      <div>
+        <h1>Gestor de Modelos IA</h1>
+        <span class="subtitle">Gemini Arquitecto + Ollama Local (3GB VRAM)</span>
+      </div>
+    </div>
+
+    <div class="status-pills">
+      <div id="pill-repo" class="pill pill-muted" title="Repositorio Git conectado al proyecto actual">
+        Repo: Ninguno
+      </div>
+      <div id="pill-gpu" class="pill pill-muted" title="Uso de VRAM en vivo (nvidia-smi)">
+        GPU: detectando...
+      </div>
+      <div id="pill-ollama" class="pill pill-muted" title="Estado del servicio Ollama local">
+        Ollama: ...
+      </div>
+      <button id="pill-gemini" class="pill pill-muted clickable" title="Configurar Gemini API Key">
+        Gemini API: ...
+      </button>
+      <button id="btn-open-ollama-models" class="btn btn-secondary btn-sm" title="Ver e instalar modelos recomendados en Ollama">
+        📦 Modelos
+      </button>
+      <button id="btn-open-settings" class="btn btn-secondary btn-sm">⚙ Ajustes</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- COLUMNA IZQUIERDA: Proyectos y Especificación -->
+    <aside class="sidebar">
+      <section class="panel-block">
+        <div class="section-head">
+          <h2>Proyectos</h2>
+          <button id="btn-new-project" class="btn btn-primary btn-xs">+ Nuevo</button>
+        </div>
+        <div id="project-list" class="project-list"></div>
+      </section>
+
+      <section id="project-editor-section" class="panel-block hidden">
+        <div class="section-head">
+          <h2>Especificación del Proyecto</h2>
+          <button id="btn-save-project" class="btn btn-secondary btn-xs">Guardar</button>
+        </div>
+
+        <label class="field">
+          <span>Nombre del proyecto</span>
+          <input id="proj-name" type="text" placeholder="Ej: Mi App de Finanzas" />
+        </label>
+
+        <label class="field">
+          <span>Carpeta local (Workspace)</span>
+          <input id="proj-workspace" type="text" placeholder="/home/diegog/Documentos/..." />
+        </label>
+
+        <label class="field">
+          <span>Descripción completa (todo lo que llevará el proyecto)</span>
+          <textarea
+            id="proj-spec"
+            rows="9"
+            placeholder="Describe aquí toda la arquitectura, módulos, tecnologías, pantallas y reglas de tu proyecto. Gemini leerá todo esto y lo dividirá en micro-tareas seguras para tu GPU de 3GB..."
+          ></textarea>
+        </label>
+
+        <div class="plan-controls">
+          <label class="field">
+            <span>Modo de Cómputo Local (reasigna tareas automáticamente)</span>
+            <select id="proj-compute-mode" class="select-sm">
+              <option value="gpu_only">🟢 Solo GPU (100% VRAM • Máxima velocidad)</option>
+              <option value="gpu_ram">🟡 Híbrido GPU + RAM (Más capacidad y contexto)</option>
+            </select>
+          </label>
+          <div id="ollama-suggest-box" class="hidden" style="padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(47, 129, 247, 0.45); background: rgba(47, 129, 247, 0.12); font-size: 11.5px; display: flex; flex-direction: column; gap: 6px;">
+            <div id="ollama-suggest-text" style="color: #c9d1d9; line-height: 1.4;"></div>
+            <div style="display: flex; gap: 6px;">
+              <button id="btn-install-suggested-quick" class="btn btn-primary btn-xs" style="flex: 1;">
+                ⬇ Instalar sugeridos
+              </button>
+              <button id="btn-view-suggested-models" class="btn btn-secondary btn-xs">
+                Ver lista
+              </button>
+            </div>
+          </div>
+          <label class="checkbox-row" title="Gemini leerá el código actual de tu carpeta para detectar qué ya está hecho y qué falta terminar">
+            <input id="proj-include-code" type="checkbox" checked />
+            <span>Auditar código existente del directorio</span>
+          </label>
+          <select id="proj-gemini-model" class="select-sm"></select>
+          <button id="btn-plan-gemini" class="btn btn-accent">
+            ✨ Planificar con Gemini
+          </button>
+          <div id="proj-session-bar" class="section-head hidden" style="margin-top: 2px;">
+            <span id="proj-session-label" class="muted"></span>
+            <button id="btn-reset-session" class="btn btn-secondary btn-xs" title="Desbloquear modelo y reiniciar sesión de contexto en Gemini">
+              Reiniciar sesión
+            </button>
+          </div>
+        </div>
+
+        <details class="memory-box">
+          <summary>Memoria compacta del proyecto</summary>
+          <textarea
+            id="proj-memory"
+            rows="6"
+            placeholder="Aquí se guarda automáticamente el resumen de arquitectura y lo que ya se completó..."
+          ></textarea>
+        </details>
+
+        <div class="git-box">
+          <div class="section-head">
+            <span class="git-title">Git, Scrum &amp; Verificación IA</span>
+            <span id="git-branch-badge" class="muted">Detectando...</span>
+          </div>
+
+          <div class="field" style="gap: 2px;">
+            <span>Repositorio conectado</span>
+            <div id="git-repo-display" style="font-size: 12px; font-family: var(--mono); color: var(--text);">Ninguno</div>
+          </div>
+
+          <div id="gh-cli-status" class="muted" style="font-size: 11px;"></div>
+
+          <label class="field">
+            <span>Sprint en GitHub Scrum (Milestone)</span>
+            <input id="proj-github-sprint" type="text" placeholder="Sprint 1" />
+          </label>
+
+          <div class="git-box-actions">
+            <button id="btn-scrum-publish" class="btn btn-accent btn-xs" title="Crea Issues y Milestone en GitHub para las tareas del proyecto">
+              ⬆ Publicar Scrum
+            </button>
+            <button id="btn-scrum-sync" class="btn btn-secondary btn-xs" title="Importa y sincroniza Issues desde GitHub">
+              ⬇ Sincronizar
+            </button>
+          </div>
+
+          <label class="field">
+            <span>Modo de Commit al aplicar cambios</span>
+            <select id="proj-git-mode" class="select-sm">
+              <option value="manual">Manual (IA verifica y pide aprobación)</option>
+              <option value="auto">Automático (commit si pasa verificación)</option>
+              <option value="off">Desactivado</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Verificador IA de Git / Commits</span>
+            <select id="proj-git-verifier" class="select-sm">
+              <option value="gemini">Gemini ligero (sin historial)</option>
+              <option value="ollama">Ollama local (0 tokens API)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Comando de verificación (opcional)</span>
+            <input id="proj-verify-cmd" type="text" placeholder="Auto (ej: ./mvnw -q test-compile)" />
+          </label>
+
+          <div class="git-box-actions">
+            <button id="btn-git-verify-sidebar" class="btn btn-primary btn-xs">
+              🔍 Verificar y Commitear
+            </button>
+            <button id="btn-git-push-sidebar" class="btn btn-secondary btn-xs" title="Subir commits a GitHub (git push)">
+              ⬆ Push
+            </button>
+          </div>
+        </div>
+
+        <div class="danger-zone">
+          <button id="btn-delete-project" class="btn btn-ghost-danger btn-xs">Eliminar proyecto</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- COLUMNA CENTRAL: Lista Ordenada de Tareas -->
+    <section class="tasks-pane">
+      <div id="empty-project-state" class="empty-state">
+        <div class="empty-icon">🧭</div>
+        <h3>Crea o selecciona un proyecto</h3>
+        <p>
+          Escribe la especificación completa a la izquierda y deja que <strong>Gemini</strong> la divida en
+          micro-tareas ordenadas para ejecutarlas con tus modelos locales de <strong>Ollama</strong> sin saturar tus 3 GB de VRAM.
+        </p>
+        <button id="btn-empty-new" class="btn btn-primary">+ Crear primer proyecto</button>
+      </div>
+
+      <div id="tasks-container" class="tasks-wrapper hidden">
+        <div class="tasks-header">
+          <div>
+            <h2 id="active-project-title">Tareas</h2>
+            <div class="progress-row">
+              <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+              <span id="progress-text" class="muted">0 / 0 completadas</span>
+            </div>
+          </div>
+          <div class="tasks-actions">
+            <button id="btn-add-task" class="btn btn-secondary btn-sm">+ Tarea manual</button>
+          </div>
+        </div>
+
+        <div id="toolchain-alert" class="hidden" style="padding: 9px 11px; border-radius: 8px; border: 1px solid rgba(210, 153, 34, 0.55); background: rgba(210, 153, 34, 0.14); color: #f0c674; font-size: 12px; line-height: 1.45;"></div>
+
+        <div class="autopilot-bar" style="display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);">
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <button id="btn-autopilot-start" class="btn btn-success btn-sm" style="flex: 1;" title="Ejecuta cada tarea en orden, compila/prueba automáticamente, reintenta si falla y avanza hasta terminar">
+              ▶ Ejecutar Todo en Secuencia
+            </button>
+            <button id="btn-autopilot-stop" class="btn btn-ghost-danger btn-sm hidden">
+              ⏹ Detener
+            </button>
+          </div>
+          <div id="autopilot-status-line" class="muted hidden"></div>
+        </div>
+
+        <div class="filter-bar">
+          <button class="chip active" data-filter="all">Todas</button>
+          <button class="chip" data-filter="pending">Pendientes</button>
+          <button class="chip" data-filter="review">Por revisar</button>
+          <button class="chip" data-filter="done">Hechas</button>
+        </div>
+
+        <div id="task-list" class="task-list"></div>
+      </div>
+    </section>
+
+    <!-- COLUMNA DERECHA: Estudio de Ejecución y Diff Viewer -->
+    <section id="task-detail-pane" class="detail-pane">
+      <div id="no-task-selected" class="empty-state">
+        <div class="empty-icon">🛠️</div>
+        <h3>Selecciona una tarea</h3>
+        <p>Aquí verás el medidor de tokens para 3GB VRAM, el selector de modelo local, la consola en vivo y los diffs antes de guardar en disco.</p>
+      </div>
+
+      <div id="task-studio" class="task-studio hidden">
+        <div class="studio-head">
+          <div class="studio-title-row">
+            <span id="detail-status-badge" class="badge">pending</span>
+            <input id="detail-title" class="title-input" type="text" />
+          </div>
+          <div class="studio-head-actions">
+            <button id="btn-save-task" class="btn btn-secondary btn-xs">Guardar cambios</button>
+            <button id="btn-delete-task" class="btn btn-ghost-danger btn-xs">Eliminar</button>
+          </div>
+        </div>
+
+        <div id="detail-block-reason-box" class="hidden" style="margin-bottom:10px;padding:10px 12px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.1);color:#fecaca;font-size:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+            <span style="font-weight:600;">⛔ Motivo del bloqueo</span>
+            <button id="btn-open-missing-dep" class="btn btn-primary btn-xs hidden">📦 Ver cómo instalar dependencia</button>
+          </div>
+          <pre id="detail-block-reason-text" style="margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:11px;max-height:160px;overflow-y:auto;"></pre>
+        </div>
+
+        <!-- Medidor de Contexto / VRAM Guard -->
+        <div class="budget-card">
+          <div class="budget-top">
+            <span>Presupuesto de contexto (VRAM Guard)</span>
+            <strong id="budget-label">Calculando...</strong>
+          </div>
+          <div class="budget-bar">
+            <div id="budget-fill" class="budget-fill"></div>
+          </div>
+          <div id="budget-files-info" class="budget-files muted"></div>
+        </div>
+
+        <!-- Configuración del modelo para esta tarea -->
+        <div class="grid-2">
+          <label class="field">
+            <span>Modelo para ejecutar</span>
+            <select id="detail-model"></select>
+          </label>
+          <label class="field">
+            <span>Ventana de contexto (num_ctx)</span>
+            <select id="detail-num-ctx">
+              <option value="2048">2,048 tokens (Ultra seguro)</option>
+              <option value="4096" selected>4,096 tokens (Recomendado 3GB)</option>
+              <option value="6144">6,144 tokens (Ajustado)</option>
+              <option value="8192">8,192 tokens (Ideal para 1.5B)</option>
+              <option value="16384">16,384 tokens (Solo 1.5B + KV q8)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Archivos objetivo (separados por coma)</span>
+            <input id="detail-target-files" type="text" placeholder="src/utils.py" />
+          </label>
+          <label class="field">
+            <span>Archivos de contexto mínimos (coma)</span>
+            <input id="detail-context-files" type="text" placeholder="src/models.py" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Instrucciones quirúrgicas para la IA</span>
+          <textarea id="detail-instructions" rows="6"></textarea>
+        </label>
+
+        <label class="field">
+          <span>Criterio de aceptación</span>
+          <input id="detail-criteria" type="text" />
+        </label>
+
+        <label class="field">
+          <span>Feedback extra (opcional, para reintentos o correcciones)</span>
+          <input id="detail-feedback" type="text" placeholder="Ej: Usa tipado estricto y corrige el import de Path..." />
+        </label>
+
+        <!-- Botonera de Ejecución -->
+        <div class="run-actions">
+          <button id="btn-run-ollama" class="btn btn-primary">▶ Ejecutar en Local (Ollama)</button>
+          <button id="btn-split-task" class="btn btn-secondary" title="Si la tarea es muy grande para 3GB VRAM, Gemini la parte en sub-tareas">
+            ✂ Dividir tarea
+          </button>
+          <button id="btn-run-gemini" class="btn btn-accent" title="Rescate: ejecuta esta tarea directamente en Gemini API">
+            ⚡ Escalar a Gemini
+          </button>
+        </div>
+
+        <!-- Consola de Streaming -->
+        <div class="output-section">
+          <div class="section-head">
+            <h3>Salida en vivo</h3>
+            <span id="run-stats" class="muted"></span>
+          </div>
+          <pre id="live-output" class="console-output">(Aún no ejecutada)</pre>
+        </div>
+
+        <!-- Diff Viewer & Aplicar -->
+        <div id="proposals-section" class="proposals-section hidden">
+          <div class="section-head">
+            <h3>Cambios propuestos (Diff)</h3>
+            <div class="proposal-actions">
+              <button id="btn-apply-diffs" class="btn btn-success btn-sm">
+                ✓ Aplicar cambios al disco y completar
+              </button>
+              <button id="btn-git-verify-task" class="btn btn-secondary btn-sm" title="Verifica compilación + diff con IA y prepara el commit">
+                🔍 Verificar y Commitear
+              </button>
+            </div>
+          </div>
+          <div id="proposals-list" class="proposals-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- CONSOLA INFERIOR DE PROCESOS EN VIVO -->
+  <section id="activity-dock" class="activity-dock">
+    <div id="activity-dock-bar" class="activity-dock-bar">
+      <div class="activity-dock-left">
+        <span id="activity-dot" class="activity-dot"></span>
+        <strong class="activity-dock-title">Consola de Procesos</strong>
+        <span id="activity-latest" class="activity-latest muted">Esperando actividad...</span>
+      </div>
+      <div class="activity-dock-controls">
+        <div class="activity-filters" id="activity-filters">
+          <button class="chip chip-xs active" data-log-source="all">Todo</button>
+          <button class="chip chip-xs" data-log-source="gemini">Gemini</button>
+          <button class="chip chip-xs" data-log-source="ollama">Ollama</button>
+          <button class="chip chip-xs" data-log-source="audit">Auditoría</button>
+          <button class="chip chip-xs" data-log-source="git">Git</button>
+        </div>
+        <button id="btn-clear-logs" class="btn btn-secondary btn-xs">Limpiar</button>
+        <button id="btn-toggle-dock" class="btn btn-secondary btn-xs">▼ Ocultar</button>
+      </div>
+    </div>
+    <div id="activity-log-body" class="activity-log-body"></div>
+  </section>
+
+  <!-- MODAL: Ajustes -->
+  <div id="modal-settings" class="modal hidden">
+    <div class="modal-card">
+      <div class="section-head">
+        <h2>⚙ Configuración</h2>
+        <button id="btn-close-settings" class="btn btn-secondary btn-xs">Cerrar</button>
+      </div>
+
+      <label class="field">
+        <span>Gemini API Key</span>
+        <input id="set-gemini-key" type="password" placeholder="AIza... (déjalo vacío para mantener la actual)" />
+        <small id="set-gemini-preview" class="muted"></small>
+      </label>
+
+      <label class="field">
+        <span>Modelo Gemini por defecto (Arquitecto)</span>
+        <select id="set-gemini-model"></select>
+      </label>
+
+      <label class="field">
+        <span>URL de Ollama local</span>
+        <input id="set-ollama-url" type="text" placeholder="http://127.0.0.1:11434" />
+      </label>
+
+      <div class="tip-box">
+        <strong>Tip para tu GTX 1050 3GB (CachyOS):</strong><br />
+        Configura <code>OLLAMA_MAX_LOADED_MODELS=1</code>, <code>OLLAMA_FLASH_ATTENTION=1</code> y
+        <code>OLLAMA_KV_CACHE_TYPE=q8_0</code> en <code>ollama.service</code> para evitar desbordes de VRAM.
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-save-settings" class="btn btn-primary">Guardar configuración</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Nuevo Proyecto -->
+  <div id="modal-new-project" class="modal hidden">
+    <div class="modal-card">
+      <div class="section-head">
+        <h2>Nuevo Proyecto</h2>
+        <button id="btn-close-new-project" class="btn btn-secondary btn-xs">Cerrar</button>
+      </div>
+
+      <label class="field">
+        <span>Nombre del proyecto</span>
+        <input id="new-proj-name" type="text" placeholder="Ej: Sistema de Inventario" />
+      </label>
+
+      <label class="field">
+        <span>Ruta de la carpeta local del proyecto</span>
+        <input id="new-proj-workspace" type="text" placeholder="/home/diegog/Documentos/AProyectos/MiProyecto" />
+      </label>
+
+      <label class="field">
+        <span>Especificación inicial (puedes editarla después)</span>
+        <textarea id="new-proj-spec" rows="5" placeholder="Describe qué quieres construir..."></textarea>
+      </label>
+
+      <div class="modal-footer">
+        <button id="btn-create-project-confirm" class="btn btn-primary">Crear proyecto</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Verificación IA y Git Commit -->
+  <div id="modal-git-commit" class="modal hidden">
+    <div class="modal-card modal-card-lg">
+      <div class="section-head">
+        <h2>🔍 Verificación IA y Git Commit</h2>
+        <button id="btn-close-git-modal" class="btn btn-secondary btn-xs">Cerrar</button>
+      </div>
+
+      <div id="git-modal-loading" class="muted hidden">
+        ⏳ Ejecutando compilación/verificación y analizando el diff con la IA...
+      </div>
+
+      <div id="git-modal-content" class="git-modal-content">
+        <div id="git-verdict-banner" class="verdict-banner"></div>
+
+        <details class="memory-box" id="git-build-details">
+          <summary id="git-build-summary">Resultado de compilación / verificación</summary>
+          <pre id="git-build-output" class="console-output" style="max-height: 150px;"></pre>
+        </details>
+
+        <div class="field">
+          <span>Archivos con cambios (git status)</span>
+          <div id="git-changed-files" class="git-files-list muted"></div>
+        </div>
+
+        <label class="field">
+          <span>Mensaje de Commit generado por la IA (editable)</span>
+          <textarea id="git-commit-message" rows="4" placeholder="feat(modulo): descripción coherente..."></textarea>
+        </label>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-git-reverify" class="btn btn-secondary btn-sm">🔄 Re-verificar</button>
+        <button id="btn-git-push-modal" class="btn btn-secondary btn-sm">⬆ Push a GitHub</button>
+        <button id="btn-git-confirm-commit" class="btn btn-success">✓ Confirmar Commit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Modelos Ollama Sugeridos e Instalador 1-Clic -->
+  <div id="modal-ollama-models" class="modal hidden">
+    <div class="modal-card modal-card-lg">
+      <div class="section-head">
+        <h2>📦 Modelos Locales de Ollama</h2>
+        <button id="btn-close-ollama-models" class="btn btn-secondary btn-xs">Cerrar</button>
+      </div>
+
+      <div id="ollama-hw-summary" class="muted">Detectando hardware y modelos instalados...</div>
+
+      <div id="ollama-pull-progress-box" class="budget-card hidden">
+        <div class="budget-top">
+          <span id="ollama-pull-title">Descargando modelo...</span>
+          <strong id="ollama-pull-pct">0%</strong>
+        </div>
+        <div class="budget-bar">
+          <div id="ollama-pull-fill" class="budget-fill" style="width: 0%;"></div>
+        </div>
+        <div id="ollama-pull-status" class="muted">Conectando con Ollama...</div>
+      </div>
+
+      <div id="ollama-models-list" style="display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto;"></div>
+
+      <div class="modal-footer">
+        <button id="btn-install-all-missing" class="btn btn-primary hidden">
+          ⬇ Instalar todos los sugeridos
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Dependencia Faltante -->
+  <div id="modal-missing-dep" class="modal hidden">
+    <div class="modal-card" style="max-width:700px;border:1px solid rgba(245,158,11,0.55);">
+      <div class="modal-head">
+        <h3>📦 Falta instalar una dependencia externa</h3>
+        <button class="btn btn-secondary btn-xs" data-close-modal="modal-missing-dep">Cerrar</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div id="missing-dep-summary" style="font-size:13px;line-height:1.45;"></div>
+
+        <div style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.85);border:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span class="muted" style="font-size:12px;font-weight:600;">Comando sugerido para arreglarlo:</span>
+            <button id="btn-copy-dep-cmd" class="btn btn-secondary btn-xs">📋 Copiar comando</button>
+          </div>
+          <pre id="missing-dep-cmd" style="margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:12px;color:#86efac;"></pre>
+        </div>
+
+        <div style="padding:10px 12px;border-radius:8px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.35);">
+          <div style="font-size:12px;font-weight:600;color:#fca5a5;margin-bottom:4px;">Detalle del error detectado:</div>
+          <pre id="missing-dep-error" style="margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:11px;max-height:220px;overflow-y:auto;color:#fecaca;"></pre>
+        </div>
+
+        <div style="padding:10px 12px;border-radius:8px;background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.4);font-size:13px;color:#dbeafe;">
+          <strong>Siguiente paso:</strong> Cuando instales las dependencias faltantes, continúa en la tarea donde tuviste el error pulsando <strong>▶ Ejecutar Todo en Secuencia</strong> o <strong>▶ Ejecutar en Local</strong>.
+        </div>
+
+        <div class="modal-actions">
+          <button id="btn-missing-dep-ok" class="btn btn-primary" data-close-modal="modal-missing-dep">Entendido, ir a la tarea</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js?v=20261213h"></script>
+</body>
+</html>
