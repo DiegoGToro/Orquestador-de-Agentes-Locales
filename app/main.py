@@ -49,6 +49,7 @@ from app.models import (
 )
 from app.ollama_client import (
     OllamaClient,
+    compute_effective_num_ctx,
     filter_models_for_compute_mode,
     get_gpu_vram_info,
     get_recommended_models_for_mode,
@@ -269,10 +270,20 @@ def _build_task_prompt(project: Project, task: Task, extra_feedback: str = "") -
     reserve_output = 1024
     recommended_total = total_input_tokens + reserve_output
 
+    ctx_plan = compute_effective_num_ctx(
+        configured_ctx=task.num_ctx,
+        total_input_tokens=total_input_tokens,
+        compute_mode=project.compute_mode,
+        model_name=task.active_model or "",
+    )
+    effective_ctx = ctx_plan["effective_ctx"]
+    configured_ctx = ctx_plan["configured_ctx"]
+    auto_adjusted_ctx = ctx_plan["auto_adjusted"]
+
     status_level = "ok"
-    if total_input_tokens > task.num_ctx * 0.80:
+    if total_input_tokens > effective_ctx * 0.80:
         status_level = "danger"
-    elif total_input_tokens > task.num_ctx * 0.60:
+    elif total_input_tokens > effective_ctx * 0.60:
         status_level = "warn"
 
     budget = {
@@ -280,9 +291,14 @@ def _build_task_prompt(project: Project, task: Task, extra_feedback: str = "") -
         "prompt_tokens": user_tokens,
         "total_input_tokens": total_input_tokens,
         "saved_tokens": saved_tokens,
-        "num_ctx": task.num_ctx,
+        "num_ctx": effective_ctx,
+        "configured_num_ctx": configured_ctx,
+        "max_auto_ctx": ctx_plan["max_auto_ctx"],
+        "auto_adjusted_ctx": auto_adjusted_ctx,
+        "hardware_summary": ctx_plan["hardware_summary"],
+        "compute_mode": project.compute_mode,
         "recommended_min_ctx": recommended_total,
-        "usage_pct": min(100, round((total_input_tokens / max(1, task.num_ctx)) * 100)),
+        "usage_pct": min(100, round((total_input_tokens / max(1, effective_ctx)) * 100)),
         "level": status_level,
         "files": files_meta,
     }
@@ -1001,18 +1017,19 @@ async def run_task_stream(project_id: str, task_id: str, req: RunTaskRequest) ->
                     model_name = "qwen2.5-coder:3b"
                 used_provider_model = model_name
                 ollama = OllamaClient(settings.ollama_base_url)
+                effective_ctx = int(budget.get("num_ctx") or task.num_ctx)
                 activity_log.emit(
-                    f"Ejecutando '{task.title}' en Ollama local ({model_name}, num_ctx={task.num_ctx}, entrada ~{budget['total_input_tokens']:,} tok)...",
+                    f"Ejecutando '{task.title}' en Ollama local ({model_name}, num_ctx={effective_ctx}, entrada ~{budget['total_input_tokens']:,} tok)...",
                     source="ollama",
                     level="info",
                 )
-                yield _sse("meta", {"provider": "ollama", "model": model_name, "num_ctx": task.num_ctx})
+                yield _sse("meta", {"provider": "ollama", "model": model_name, "num_ctx": effective_ctx})
 
                 async for ev in ollama.stream_chat(
                     model=model_name,
                     system_prompt=LOCAL_WORKER_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
-                    num_ctx=task.num_ctx,
+                    num_ctx=effective_ctx,
                     temperature=req.temperature,
                 ):
                     if ev["type"] == "delta":

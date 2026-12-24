@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import re
 import shutil
 import subprocess
@@ -26,10 +27,11 @@ from app.git_verifier import (
     run_verify_command,
 )
 from app.models import Project, Task, utc_now_iso
-from app.ollama_client import OllamaClient
+from app.ollama_client import OllamaClient, compute_effective_num_ctx
 from app.storage import Storage
 from app.workspace import (
     apply_file_proposals,
+    build_workspace_symbol_map,
     extract_file_proposals,
     restore_files,
     snapshot_files,
@@ -225,7 +227,7 @@ def _detect_cross_file_mismatch(
                 "missing_member": prop_name,
             }
 
-    # 5) Error de esquema SQL en tests (ej. ProgrammingError / OperationalError por columna o tabla faltante en Postgres/SQLite)
+    # 5) Error de esquema SQL o aislamiento en tests (ProgrammingError / OperationalError en Postgres o SQLite/aiosqlite)
     if (
         re.search(r"(?:ProgrammingError|OperationalError|UndefinedColumn|no such column|no such table)", text)
         and ("[SQL:" in text or "psycopg" in text or "sqlite" in text.lower())
@@ -233,12 +235,31 @@ def _detect_cross_file_mismatch(
         conftest_rel = "tests/conftest.py"
         if conftest_rel not in targets_norm and (ws / conftest_rel).is_file():
             consumer_rel = _extract_consumer_file_from_traceback(text, workspace_path, conftest_rel)
+            is_sqlite_err = ("aiosqlite" in text.lower() or "sqlite" in text.lower()) and "psycopg" not in text.lower()
+            if is_sqlite_err:
+                hint_msg = (
+                    "OperationalError en SQLite/aiosqlite (`no such table`): un servicio (ej. `app.services.checker`) "
+                    "usa `AsyncSessionLocal` o `SessionLocal` ligado al `engine` antiguo sin `StaticPool`, abriendo una "
+                    "BD `:memory:` vacía distinta. Solución obligatoria en `tests/conftest.py`: "
+                    "1) Además de parchear `db_module.engine`, `checker_module.engine` y `main_module.engine`, "
+                    "parchea TAMBIÉN `db_module.AsyncSessionLocal = TestingSessionLocal` y "
+                    "`checker_module.AsyncSessionLocal = TestingSessionLocal` (y cualquier módulo en `sys.modules` que tenga `AsyncSessionLocal` o `SessionLocal`); "
+                    "2) Mantén `client` en `scope='function'` y `Base.metadata.create_all` antes de cada test."
+                )
+            else:
+                hint_msg = (
+                    "BD aislada 100% en memoria sin tocar PostgreSQL/MySQL real: "
+                    "1) Fija `os.environ['DATABASE_URL'] = 'sqlite+aiosqlite:///:memory:'` ANTES de importar cualquier módulo `app.*`; "
+                    "2) Crea el async engine con `StaticPool` y sobreescribe `app.database.engine = engine`, `app.main.engine = engine` "
+                    "(referencia usada por lifespan(app)) y cualquier servicio que importe `engine` (ej. `app.services.checker.engine = engine`); "
+                    "3) Registra `app.dependency_overrides[get_db] = override_get_db` y ejecuta `drop_all`/`create_all`."
+                )
             return {
                 "kind": "test_db_schema",
                 "source_file": conftest_rel,
                 "consumer_file": consumer_rel or "",
                 "symbol": "conftest.py",
-                "missing_member": "BD aislada en memoria (sqlite+aiosqlite:///:memory: con StaticPool, drop_all/create_all y app.dependency_overrides[get_db])",
+                "missing_member": hint_msg,
             }
 
     # 6) Error al cargar tests/conftest.py (NameError, ImportError, SyntaxError dentro de conftest.py)
@@ -299,6 +320,24 @@ def _detect_cross_file_mismatch(
                 "consumer_file": "",
                 "symbol": consumer_rel,
                 "missing_member": "formato de respuesta compatible con response_model (ResponseValidationError)",
+            }
+
+    # 9) Error de runtime genérico (NameError / UnboundLocalError) en un archivo de aplicación fuera de target_files
+    m_rt = re.search(r"((?:NameError|UnboundLocalError):\s*[^\n]+)", text)
+    if m_rt:
+        culprit_rel = _extract_consumer_file_from_traceback(text, workspace_path, "")
+        if (
+            culprit_rel
+            and culprit_rel not in targets_norm
+            and not culprit_rel.startswith("tests/")
+            and (ws / culprit_rel).is_file()
+        ):
+            return {
+                "kind": "runtime_app_error",
+                "source_file": culprit_rel,
+                "consumer_file": "",
+                "symbol": culprit_rel,
+                "missing_member": m_rt.group(1).strip(),
             }
 
     return None
@@ -450,6 +489,154 @@ def _detect_missing_dependency(error_output: str, workspace_path: str) -> Option
     return None
 
 
+_PY_BUILTINS = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__", "__spec__"}
+
+
+def _collect_target_names(node: ast.AST, out: set[str]) -> None:
+    if isinstance(node, ast.Name):
+        out.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(node, ast.Starred):
+        _collect_target_names(node.value, out)
+
+
+def _find_undefined_python_names(source_code: str) -> list[str]:
+    """
+    Analiza el AST de un archivo Python y devuelve nombres usados (Load) que nunca
+    fueron importados ni definidos en ningún scope visible (atrapa NameError dormidos).
+    """
+    try:
+        tree = ast.parse(source_code)
+    except Exception:
+        return []
+
+    def _bound_in_block(stmts: list[ast.stmt]) -> set[str]:
+        names: set[str] = set()
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(st.name)
+            elif isinstance(st, ast.Import):
+                for alias in st.names:
+                    names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(st, ast.ImportFrom):
+                for alias in st.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name)
+            elif isinstance(st, ast.Assign):
+                for t in st.targets:
+                    _collect_target_names(t, names)
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                names.add(st.target.id)
+            elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
+                names.add(st.target.id)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                _collect_target_names(st.target, names)
+                names |= _bound_in_block(st.body) | _bound_in_block(st.orelse)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    if item.optional_vars is not None:
+                        _collect_target_names(item.optional_vars, names)
+                names |= _bound_in_block(st.body)
+            elif isinstance(st, ast.If):
+                names |= _bound_in_block(st.body) | _bound_in_block(st.orelse)
+            elif isinstance(st, ast.While):
+                names |= _bound_in_block(st.body) | _bound_in_block(st.orelse)
+            elif isinstance(st, ast.Try):
+                names |= _bound_in_block(st.body) | _bound_in_block(st.orelse) | _bound_in_block(st.finalbody)
+                for h in st.handlers:
+                    if h.name:
+                        names.add(h.name)
+                    names |= _bound_in_block(h.body)
+        return names
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            return []
+
+    undefined: list[str] = []
+    seen_undef: set[str] = set()
+
+    def _visit(node: ast.AST, scope: set[str], in_annotation: bool = False) -> None:
+        if isinstance(node, ast.Module):
+            mod_scope = scope | _bound_in_block(node.body)
+            for st in node.body:
+                _visit(st, mod_scope, False)
+            return
+
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                _visit(dec, scope, False)
+            for base in node.bases:
+                _visit(base, scope, False)
+            cls_scope = scope | _bound_in_block(node.body)
+            for st in node.body:
+                _visit(st, cls_scope, False)
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit(dec, scope, False)
+            for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                _visit(d, scope, False)
+            fn_scope = set(scope)
+            for arg in (
+                node.args.posonlyargs
+                + node.args.args
+                + node.args.kwonlyargs
+                + ([node.args.vararg] if node.args.vararg else [])
+                + ([node.args.kwarg] if node.args.kwarg else [])
+            ):
+                fn_scope.add(arg.arg)
+            fn_scope |= _bound_in_block(node.body)
+            for st in node.body:
+                _visit(st, fn_scope, False)
+            return
+
+        if isinstance(node, ast.Lambda):
+            l_scope = set(scope)
+            for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                l_scope.add(arg.arg)
+            if node.args.vararg:
+                l_scope.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                l_scope.add(node.args.kwarg.arg)
+            _visit(node.body, l_scope, False)
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            c_scope = set(scope)
+            for gen in node.generators:
+                _visit(gen.iter, c_scope, False)
+                _collect_target_names(gen.target, c_scope)
+                for cond in gen.ifs:
+                    _visit(cond, c_scope, False)
+            if isinstance(node, ast.DictComp):
+                _visit(node.key, c_scope, False)
+                _visit(node.value, c_scope, False)
+            else:
+                _visit(node.elt, c_scope, False)
+            return
+
+        if isinstance(node, ast.AnnAssign):
+            if node.value is not None:
+                _visit(node.value, scope, False)
+            return
+
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and not in_annotation:
+            if node.id not in scope and node.id not in _PY_BUILTINS and node.id not in seen_undef:
+                seen_undef.add(node.id)
+                undefined.append(node.id)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, scope, in_annotation)
+
+    _visit(tree, set())
+    return undefined
+
+
 def _verify_python_written_files(workspace_path: str, written: list[str]) -> dict:
     """
     Valida sintaxis (py_compile) e importación real de los archivos .py recién escritos.
@@ -479,6 +666,21 @@ def _verify_python_written_files(workspace_path: str, written: list[str]) -> dic
             return {"ok": False, "command": "py_compile", "output": err}
     except Exception as exc:
         return {"ok": False, "command": "py_compile", "output": str(exc)}
+
+    # 1.5) Chequeo estático AST de nombres sin definir dentro de funciones (atrapa NameError dormidos)
+    for rel in py_files:
+        fpath = ws / rel
+        if fpath.is_file():
+            undef = _find_undefined_python_names(fpath.read_text(encoding="utf-8", errors="ignore"))
+            if undef:
+                return {
+                    "ok": False,
+                    "command": f"ast undefined-names ({rel})",
+                    "output": (
+                        f"NameError estático en `{rel}`: los siguientes símbolos se usan pero nunca fueron "
+                        f"importados ni definidos: {', '.join(undef[:15])}."
+                    ),
+                }
 
     # 2) Chequeo de importación real para módulos de aplicación (y tests/conftest.py)
     modules: list[str] = []
@@ -970,6 +1172,16 @@ class AutopilotManager:
 
         src_content = src_path.read_text(encoding="utf-8", errors="ignore")
         extra_sections: list[str] = []
+        undef_in_src = _find_undefined_python_names(src_content) if source_rel.endswith(".py") else []
+        if undef_in_src:
+            extra_sections.append(
+                f"⚠️ TODOS LOS SÍMBOLOS SIN DEFINIR/IMPORTAR EN `{source_rel}` (detectados por AST):\n"
+                f"{', '.join(undef_in_src[:20])}\n"
+                "Corrige e importa TODOS estos símbolos de una sola vez en esta entrega."
+            )
+        sym_map = build_workspace_symbol_map(project.workspace_path, exclude_files=[source_rel], max_chars=1800)
+        if sym_map:
+            extra_sections.append(f"MAPA VIVO DE CONTRATOS DEL WORKSPACE (para saber de dónde importar cada símbolo):\n{sym_map}")
         if consumer_rel and (ws / consumer_rel).is_file():
             cons_txt = (ws / consumer_rel).read_text(encoding="utf-8", errors="ignore")[:4500]
             extra_sections.append(f"ARCHIVO CONSUMIDOR QUE FALLÓ (`{consumer_rel}`):\n```python\n{cons_txt}\n```")
@@ -996,35 +1208,59 @@ class AutopilotManager:
 
         repair_ctx = max(task.num_ctx, 6144) if project.compute_mode == "gpu_ram" else task.num_ctx
         repair_feedback = ""
-        for rep_try in range(1, 3):
+        has_gemini = bool((settings.gemini_api_key or "").strip())
+        repair_ladder: list[tuple[str, str]] = [("ollama", repair_model), ("ollama", repair_model)]
+        if has_gemini:
+            repair_ladder.append(("gemini", project.active_gemini_model or project.gemini_model or settings.gemini_default_model))
+
+        for rep_try, (rep_provider, rep_model) in enumerate(repair_ladder, start=1):
             prompt_to_send = repair_prompt + (
-                f"\n\nCORRECCIÓN DEL INTENTO ANTERIOR ({rep_try - 1}/2):\n{repair_feedback}"
+                f"\n\nCORRECCIÓN DEL INTENTO ANTERIOR ({rep_try - 1}/{len(repair_ladder)}):\n{repair_feedback}"
                 if repair_feedback
                 else ""
             )
             try:
-                output_text, _ = await self._run_ollama_once(
-                    settings.ollama_base_url,
-                    repair_model,
-                    prompt_to_send,
-                    repair_ctx,
-                    st=st,
-                )
+                if rep_provider == "ollama":
+                    output_text, _ = await self._run_ollama_once(
+                        settings.ollama_base_url,
+                        rep_model,
+                        prompt_to_send,
+                        repair_ctx,
+                        st=st,
+                    )
+                else:
+                    activity_log.emit(
+                        f"🔧 Escalando auto-reparación cruzada de `{source_rel}` a Gemini ({rep_model}) tras 2 intentos locales...",
+                        source="gemini",
+                        level="warn",
+                    )
+                    output_text, used_g, iid = await self._run_gemini_once(
+                        settings.gemini_api_key,
+                        project,
+                        prompt_to_send,
+                        rep_model,
+                    )
+                    rep_model = used_g
+                    if used_g:
+                        project.active_gemini_model = used_g
+                        project.gemini_model = used_g
+                    if iid:
+                        project.gemini_interaction_id = iid
             except Exception as exc:
                 activity_log.emit(
-                    f"Auto-reparación cruzada en `{source_rel}` (intento {rep_try}/2) falló al invocar Ollama: {exc}",
-                    source="ollama",
+                    f"Auto-reparación cruzada en `{source_rel}` (intento {rep_try}/{len(repair_ladder)}) falló al invocar {rep_provider}: {exc}",
+                    source=rep_provider,
                     level="warn",
                 )
-                return False
+                continue
 
             proposals = extract_file_proposals(output_text, project.workspace_path, default_target_files=[source_rel])
             target_props = [p for p in proposals if p.path.replace("\\", "/").lstrip("./") == source_rel and p.diff.strip()]
             if not target_props:
                 repair_feedback = f"No devolviste un bloque válido `<<<FILE: {source_rel}>>> ... <<<END_FILE>>>` con cambios."
                 activity_log.emit(
-                    f"Auto-reparación cruzada en `{source_rel}` (intento {rep_try}/2) no produjo cambios válidos.",
-                    source="ollama",
+                    f"Auto-reparación cruzada en `{source_rel}` (intento {rep_try}/{len(repair_ladder)}) no produjo cambios válidos.",
+                    source=rep_provider,
                     level="warn",
                 )
                 continue
@@ -1038,19 +1274,19 @@ class AutopilotManager:
                 first_line = chk_err.splitlines()[-1][:140] if chk_err else py_chk.get("command", "")
                 repair_feedback = (
                     f"Tu archivo `{source_rel}` anterior falló `{py_chk.get('command')}`:\n{chk_err}\n"
-                    "Corrige el import o sintaxis (ej. importa Boolean, DateTime, Float de sqlalchemy si los usas) "
+                    "Corrige TODOS los imports/variables sin definir "
                     f"y entrega `{source_rel}` completo."
                 )
                 activity_log.emit(
-                    f"Auto-reparación cruzada en `{source_rel}` (intento {rep_try}/2) no pasó validación ({first_line}); revertida.",
-                    source="ollama",
+                    f"Auto-reparación cruzada en `{source_rel}` (intento {rep_try}/{len(repair_ladder)}) no pasó validación ({first_line}); revertida.",
+                    source=rep_provider,
                     level="warn",
                 )
                 continue
 
             activity_log.emit(
-                f"✅ Auto-reparación cruzada completada en `{source_rel}` por Ollama ({repair_model}, intento {rep_try}/2). Re-verificando Tarea #{task.order + 1}...",
-                source="ollama",
+                f"✅ Auto-reparación cruzada completada en `{source_rel}` por {rep_provider}:{rep_model} (intento {rep_try}/{len(repair_ladder)}). Re-verificando Tarea #{task.order + 1}...",
+                source=rep_provider,
                 level="ok",
             )
             return True
@@ -1122,19 +1358,14 @@ class AutopilotManager:
 
             try:
                 if provider == "ollama":
-                    # Ajustar num_ctx según modo de cómputo elegido (Solo GPU vs GPU + RAM)
-                    effective_ctx = task.num_ctx
-                    if project.compute_mode == "gpu_ram":
-                        if effective_ctx < 6144 and budget["total_input_tokens"] > effective_ctx * 0.50:
-                            effective_ctx = 6144
-                        if effective_ctx < 8192 and budget["total_input_tokens"] > 4200:
-                            effective_ctx = 8192
-                    else:
-                        # En modo Solo GPU: 1.5b aguanta hasta 8192; 3b se mantiene en 4096-6144
-                        if "1.5b" in model_name and effective_ctx < 6144 and budget["total_input_tokens"] > effective_ctx * 0.55:
-                            effective_ctx = 6144
-                        elif "1.5b" not in model_name and effective_ctx > 4096 and budget["total_input_tokens"] <= 2600:
-                            effective_ctx = 4096
+                    # Ajustar num_ctx adaptativamente según hardware real (VRAM + RAM), modelo y modo
+                    ctx_plan = compute_effective_num_ctx(
+                        configured_ctx=task.num_ctx,
+                        total_input_tokens=budget["total_input_tokens"],
+                        compute_mode=project.compute_mode,
+                        model_name=model_name,
+                    )
+                    effective_ctx = ctx_plan["effective_ctx"]
                     activity_log.emit(
                         f"{tag} Ejecutando '{task.title}' en Ollama ({model_name}, modo={project.compute_mode}, ctx={effective_ctx}, ~{budget['total_input_tokens']:,} tok)...",
                         source="ollama",
@@ -1331,7 +1562,7 @@ class AutopilotManager:
                 err_tail = (verify_res.get("output") or "")[-1800:]
 
                 # Auto-reparación cruzada en Ollama local si el error está en otro archivo del workspace (ej. app/models.py)
-                while cross_repairs_done < 2 and not verify_res.get("ok", True):
+                while cross_repairs_done < 4 and not verify_res.get("ok", True):
                     mismatch = _detect_cross_file_mismatch(
                         err_tail,
                         project.workspace_path,

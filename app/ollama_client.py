@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import time
 from typing import AsyncGenerator
 
 import httpx
@@ -68,6 +70,106 @@ def classify_model_for_hardware(
 def classify_model_for_3gb_vram(name: str, size_bytes: int) -> dict:
     """Alias retrocompatible que usa el perfil de 3 GB VRAM + 16 GB RAM."""
     return classify_model_for_hardware(name, size_bytes, gpu_vram_mb=3072, ram_gb=16.0)
+
+
+_HW_CTX_CACHE: tuple[float, int, float] | None = None
+_VALID_CTX_TIERS = (2048, 4096, 6144, 8192, 16384)
+
+
+def _estimate_model_size_gb(model_name: str, model_size_gb: float | None = None) -> float:
+    if model_size_gb is not None and model_size_gb > 0:
+        return float(model_size_gb)
+    lower = (model_name or "").lower()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*b\b", lower)
+    if m:
+        params_b = float(m.group(1))
+        # Aproximación Q4_K_M (~0.65 GB por cada 1B de parámetros)
+        return round(max(0.6, params_b * 0.65), 2)
+    return 2.0
+
+
+def compute_effective_num_ctx(
+    configured_ctx: int,
+    total_input_tokens: int,
+    compute_mode: str,
+    model_name: str = "",
+    *,
+    gpu_vram_mb: int | None = None,
+    ram_gb: float | None = None,
+    model_size_gb: float | None = None,
+) -> dict:
+    """
+    Calcula dinámicamente la ventana de contexto efectiva (`num_ctx`) según la VRAM
+    real de la GPU, la RAM total del equipo, el peso del modelo y el modo de cómputo.
+    """
+    global _HW_CTX_CACHE
+    if gpu_vram_mb is None or ram_gb is None:
+        now = time.monotonic()
+        if _HW_CTX_CACHE and (now - _HW_CTX_CACHE[0]) < 15.0:
+            cached_vram, cached_ram = _HW_CTX_CACHE[1], _HW_CTX_CACHE[2]
+        else:
+            gpu_info = get_gpu_vram_info()
+            cached_vram = int(gpu_info.get("total_mb") or 0) if gpu_info.get("available") else 0
+            cached_ram = get_system_ram_gb()
+            _HW_CTX_CACHE = (now, cached_vram, cached_ram)
+        if gpu_vram_mb is None:
+            gpu_vram_mb = cached_vram
+        if ram_gb is None:
+            ram_gb = cached_ram
+
+    vram_gb = max(0.0, float(gpu_vram_mb) / 1024.0)
+    ram_total = max(1.0, float(ram_gb))
+    est_model_gb = _estimate_model_size_gb(model_name, model_size_gb)
+
+    # Calcular techo seguro de auto-ajuste según memoria libre real
+    if compute_mode == "gpu_only" and vram_gb > 0:
+        free_vram = vram_gb - est_model_gb
+        if free_vram >= 4.0:
+            max_auto_ctx = 16384
+        elif free_vram >= 1.8:
+            max_auto_ctx = 8192
+        elif free_vram >= 1.2:
+            max_auto_ctx = 6144
+        else:
+            max_auto_ctx = 4096
+    else:
+        # Híbrido GPU + RAM (o solo CPU si no hay GPU NVIDIA)
+        usable_mem = vram_gb + (ram_total * 0.60) - est_model_gb
+        if usable_mem >= 16.0:
+            max_auto_ctx = 16384
+        elif usable_mem >= 6.5:
+            max_auto_ctx = 8192
+        elif usable_mem >= 3.5:
+            max_auto_ctx = 6144
+        else:
+            max_auto_ctx = 4096
+
+    # Contexto necesario dejando ~45% de margen para la respuesta generada
+    needed_ctx = int(total_input_tokens * 1.45)
+    base_ctx = int(configured_ctx or 4096)
+    ceiling = max(base_ctx, max_auto_ctx)
+
+    effective_ctx = base_ctx
+    if needed_ctx > effective_ctx and ceiling > effective_ctx:
+        for tier in _VALID_CTX_TIERS:
+            if tier >= needed_ctx and tier <= ceiling:
+                effective_ctx = tier
+                break
+        else:
+            effective_ctx = ceiling
+
+    hw_label = (
+        f"{vram_gb:.1f}GB VRAM + {ram_total:.0f}GB RAM"
+        if vram_gb > 0
+        else f"CPU + {ram_total:.0f}GB RAM"
+    )
+    return {
+        "effective_ctx": effective_ctx,
+        "configured_ctx": base_ctx,
+        "max_auto_ctx": max_auto_ctx,
+        "auto_adjusted": effective_ctx != base_ctx,
+        "hardware_summary": hw_label,
+    }
 
 
 def filter_models_for_compute_mode(models: list[dict], compute_mode: str) -> list[dict]:

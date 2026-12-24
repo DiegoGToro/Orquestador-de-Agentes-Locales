@@ -500,13 +500,16 @@ def extract_file_proposals(
     for match in pattern_strict.finditer(raw_output):
         rel_path = match.group(1).strip().strip("`\"'")
         content = match.group(2).strip("\r")
-        if content.startswith("```"):
-            content = re.sub(r"^```[a-zA-Z0-9_+-]*\n", "", content)
-            content = re.sub(r"\n```\s*$", "", content)
+        is_markdown = rel_path.lower().endswith((".md", ".mdx", ".markdown"))
+        if content.lstrip().startswith("```"):
+            content = re.sub(r"^\s*```[a-zA-Z0-9_+-]*\n", "", content)
         # Limpiar cualquier marcador de cierre mal formado que el modelo haya dejado al final
         content = re.sub(r"\n?\s*<{2,3}\s*END[A-Z_]*\s*>{1,3}\s*$", "", content, flags=re.IGNORECASE)
         # Limpiar posible resumen final si el modelo olvidó la etiqueta de cierre
         content = re.sub(r"\n+(?:Resumen|Summary):[\s\S]*$", "", content, flags=re.IGNORECASE).rstrip()
+        # En archivos de código (no Markdown), eliminar cercas ``` huérfanas al final
+        if not is_markdown:
+            content = re.sub(r"(?:\n\s*```[a-zA-Z0-9_+-]*\s*)+$", "", content).rstrip()
         if rel_path and content:
             extracted[rel_path] = content
 

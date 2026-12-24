@@ -132,6 +132,7 @@ def is_permanent_not_found(exc: Exception) -> bool:
 def discover_available_gemini_models(
     api_key: str,
     force_refresh: bool = False,
+    quiet: bool = False,
 ) -> list[str]:
     """
     Consulta los modelos habilitados en la cuenta (como en AgenteInteligente),
@@ -147,11 +148,12 @@ def discover_available_gemini_models(
         return cached[1].copy()
 
     try:
-        activity_log.emit(
-            "Consultando disponibilidad de modelos Gemini en la cuenta...",
-            source="gemini",
-            level="info",
-        )
+        if not quiet:
+            activity_log.emit(
+                "Consultando disponibilidad de modelos Gemini en la cuenta...",
+                source="gemini",
+                level="info",
+            )
         client = create_gemini_client(key)
         discovered: list[str] = []
         for modelo in client.models.list():
@@ -174,19 +176,21 @@ def discover_available_gemini_models(
             rest = sorted(m for m in avail_set if m not in ordered)
             result = ordered + rest
             _MODELS_CACHE[key] = (now, result)
-            preview = ", ".join(result[:5]) + ("..." if len(result) > 5 else "")
-            activity_log.emit(
-                f"Modelos Gemini disponibles ({len(result)}): {preview}",
-                source="gemini",
-                level="ok",
-            )
+            if not quiet:
+                preview = ", ".join(result[:5]) + ("..." if len(result) > 5 else "")
+                activity_log.emit(
+                    f"Modelos Gemini disponibles ({len(result)}): {preview}",
+                    source="gemini",
+                    level="ok",
+                )
             return result.copy()
     except Exception as exc:
-        activity_log.emit(
-            f"No se pudo listar modelos en la cuenta ({exc}); usando lista por defecto.",
-            source="gemini",
-            level="warn",
-        )
+        if not quiet:
+            activity_log.emit(
+                f"No se pudo listar modelos en la cuenta ({exc}); usando lista por defecto.",
+                source="gemini",
+                level="warn",
+            )
 
     return PREFERRED_GEMINI_MODELS.copy()
 
@@ -216,8 +220,8 @@ def build_candidate_models(
     return candidates or PREFERRED_GEMINI_MODELS.copy()
 
 
-def format_models_for_ui(api_key: str) -> list[dict]:
-    models = discover_available_gemini_models(api_key)
+def format_models_for_ui(api_key: str, quiet: bool = True) -> list[dict]:
+    models = discover_available_gemini_models(api_key, quiet=quiet)
     return [{"id": m, "label": MODEL_LABELS.get(m, m)} for m in models]
 
 

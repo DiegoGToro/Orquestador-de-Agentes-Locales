@@ -382,21 +382,33 @@ async function refreshTaskBudget() {
 }
 
 function updateBudgetUI(b) {
+  const modeLabel = b.compute_mode === "gpu_ram" ? "Híbrido GPU+RAM" : "Solo GPU";
   const levelText =
     b.level === "danger"
-      ? "⚠ Muy justo para 3GB VRAM (considera dividir)"
+      ? `⚠ Muy justo para ${modeLabel} (considera dividir)`
       : b.level === "warn"
       ? "🟡 Uso moderado"
-      : "🟢 Óptimo para 3GB VRAM";
+      : `🟢 Óptimo (${modeLabel})`;
 
+  const hwTag = b.hardware_summary ? ` • ${b.hardware_summary}` : "";
+  const autoNote =
+    b.auto_adjusted_ctx && b.configured_num_ctx
+      ? ` • ⚡ Auto-ajustado (${b.configured_num_ctx.toLocaleString()} → ${b.num_ctx.toLocaleString()}${hwTag})`
+      : "";
   const savedNote =
     b.saved_tokens && b.saved_tokens > 0
       ? ` • 🗜️ -${b.saved_tokens.toLocaleString()} tok (Solo Firmas)`
       : "";
-  $("budget-label").textContent = `~${b.total_input_tokens.toLocaleString()} / ${b.num_ctx.toLocaleString()} tokens (${b.usage_pct}%)${savedNote} • ${levelText}`;
+  $("budget-label").textContent = `~${b.total_input_tokens.toLocaleString()} / ${b.num_ctx.toLocaleString()} tokens (${b.usage_pct}%)${autoNote}${savedNote} • ${levelText}`;
   const fill = $("budget-fill");
   fill.style.width = `${b.usage_pct}%`;
   fill.className = "budget-fill " + (b.level !== "ok" ? b.level : "");
+
+  // Reflejar el num_ctx efectivo en el selector visual si fue auto-ajustado
+  const ctxSel = $("detail-num-ctx");
+  if (ctxSel && b.num_ctx && [...ctxSel.options].some((o) => o.value === String(b.num_ctx))) {
+    ctxSel.value = String(b.num_ctx);
+  }
 
   const filesInfo = (b.files || [])
     .map((f) => {
