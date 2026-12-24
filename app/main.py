@@ -165,6 +165,11 @@ class ApplyProposalsRequest(BaseModel):
     mark_done: bool = True
 
 
+class InstallDependencyRequest(BaseModel):
+    task_id: Optional[str] = None
+    command: Optional[str] = None
+
+
 class AutopilotStartRequest(BaseModel):
     escalate_on_fail: bool = True
     stop_on_error: bool = True
@@ -633,6 +638,94 @@ async def reset_project_gemini_session(project_id: str) -> dict:
 async def get_autopilot_status(project_id: str) -> dict:
     _get_project_or_404(project_id)
     return autopilot.get_state(project_id)
+
+
+@app.post("/api/projects/{project_id}/install-dependency")
+async def install_project_dependency(project_id: str, req: InstallDependencyRequest) -> dict:
+    """Instala una dependencia de proyecto (pip/pnpm/npm/go/cargo) directamente desde la UI y desbloquea la tarea."""
+    project = _get_project_or_404(project_id)
+    target_task = None
+    if req.task_id:
+        target_task = next((t for t in project.tasks if t.id == req.task_id), None)
+    if not target_task:
+        target_task = next((t for t in project.tasks if t.status == "blocked" and t.missing_dependency), None)
+
+    raw_cmd = (req.command or "").strip()
+    if not raw_cmd and target_task and target_task.missing_dependency:
+        raw_cmd = (target_task.missing_dependency.get("install_command") or "").strip()
+    if not raw_cmd:
+        raise HTTPException(status_code=400, detail="No hay comando de instalación disponible.")
+
+    # Extraer solo el subcomando tras `cd ... && ` si viene formateado así
+    install_subcmd = raw_cmd.split("&&", 1)[1].strip() if raw_cmd.startswith("cd ") and "&&" in raw_cmd else raw_cmd
+
+    allowed_prefixes = (
+        ".venv/bin/pip install ",
+        "pip install ",
+        "pip3 install ",
+        "uv pip install ",
+        "pnpm add ",
+        "pnpm install",
+        "npm install",
+        "go get ",
+        "cargo add ",
+    )
+    if not any(install_subcmd.startswith(p) for p in allowed_prefixes) or any(
+        bad in install_subcmd for bad in (";", "|", "`", "$(", "&&", "sudo ")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Por seguridad, este comando debe ejecutarse manualmente en tu terminal: {raw_cmd}",
+        )
+
+    ws_root = Path(project.workspace_path).expanduser().resolve()
+    activity_log.emit(
+        f"📦 Instalando dependencia en '{project.name}': {install_subcmd}...",
+        source="system",
+        level="info",
+    )
+
+    def _run_install() -> tuple[int, str]:
+        import shlex as _shlex
+        import subprocess as _sp
+
+        proc = _sp.run(
+            _shlex.split(install_subcmd),
+            cwd=str(ws_root),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, out[-2500:]
+
+    try:
+        rc, output = await asyncio.to_thread(_run_install)
+    except Exception as exc:
+        activity_log.emit(f"Error instalando dependencia ({install_subcmd}): {exc}", source="system", level="error")
+        raise HTTPException(status_code=500, detail=f"Error ejecutando instalación: {exc}") from exc
+
+    if rc != 0:
+        activity_log.emit(
+            f"Falló la instalación ({install_subcmd}, exit {rc}). Revisa el detalle en el modal.",
+            source="system",
+            level="error",
+        )
+        return {"ok": False, "exit_code": rc, "output": output, "project": project.model_dump()}
+
+    if target_task:
+        target_task.status = "pending"
+        target_task.block_reason = ""
+        target_task.missing_dependency = None
+        target_task.updated_at = utc_now_iso()
+        storage.save_project(project)
+
+    activity_log.emit(
+        f"✅ Dependencia instalada correctamente ({install_subcmd}). Tarea desbloqueada y lista para continuar.",
+        source="system",
+        level="ok",
+    )
+    return {"ok": True, "exit_code": 0, "output": output, "project": project.model_dump()}
 
 
 @app.post("/api/projects/{project_id}/autopilot/start")

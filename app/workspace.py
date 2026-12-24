@@ -378,6 +378,31 @@ def build_workspace_symbol_map(
             continue
         if fpath.suffix.lower() == ".py":
             summary = _summarize_python_file_symbols(rel, content)
+        elif fpath.suffix.lower() in (".ts", ".tsx", ".js", ".jsx"):
+            ts_items: list[str] = []
+            # Interfaces y clases con sus campos principales
+            for m_if in re.finditer(
+                r"(?:export\s+)?(?:interface|class)\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\{([^}]{0,800})\}",
+                content,
+                re.DOTALL,
+            ):
+                cname = m_if.group(1)
+                body = m_if.group(2)
+                fields = re.findall(r"^\s*(?:readonly\s+|public\s+|private\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\??\s*:", body, re.MULTILINE)
+                fields = list(dict.fromkeys(fields))[:10]
+                detail = f" (campos=[{', '.join(fields)}])" if fields else ""
+                ts_items.append(f"{cname}{detail}")
+            # Types y funciones exportadas
+            for m_fn in re.finditer(
+                r"^\s*export\s+(?:async\s+)?(?:function|const|type)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                content,
+                re.MULTILINE,
+            ):
+                fn = m_fn.group(1)
+                if not any(it.startswith(fn) for it in ts_items):
+                    ts_items.append(fn)
+            ts_items = ts_items[:12]
+            summary = f"- `{rel}`: " + " | ".join(ts_items) if ts_items else ""
         else:
             decls = re.findall(
                 r"^\s*(?:export\s+|public\s+|pub\s+)?(?:class|interface|struct|type|func|fn|function)\s+([A-Za-z_][A-Za-z0-9_]*)",

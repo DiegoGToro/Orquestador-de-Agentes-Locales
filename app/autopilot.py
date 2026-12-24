@@ -65,6 +65,28 @@ class AutopilotState:
         }
 
 
+def _find_ts_type_file(workspace_path: str, type_name: str) -> Optional[str]:
+    """Busca en el workspace qué archivo .ts/.tsx define `interface|type|class <type_name>`."""
+    ws = Path(workspace_path).expanduser().resolve()
+    ignore_dirs = {".git", "node_modules", "dist", ".venv", "__pycache__", "tests"}
+    pat = re.compile(rf"\b(?:interface|type|class)\s+{re.escape(type_name)}\b")
+    candidates: list[str] = []
+    for ext in ("*.ts", "*.tsx"):
+        for path in ws.rglob(ext):
+            if any(part in ignore_dirs for part in path.relative_to(ws).parts):
+                continue
+            try:
+                txt = path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if pat.search(txt):
+                candidates.append(path.relative_to(ws).as_posix())
+    if not candidates:
+        return None
+    candidates.sort(key=lambda r: (0 if ("types" in r or "shared" in r or "models" in r) else 1, len(r)))
+    return candidates[0]
+
+
 def _find_python_table_file(workspace_path: str, table_name: str) -> Optional[str]:
     """Busca en el workspace qué archivo .py define `__tablename__ = '<table_name>'`."""
     ws = Path(workspace_path).expanduser().resolve()
@@ -340,6 +362,49 @@ def _detect_cross_file_mismatch(
                 "missing_member": m_rt.group(1).strip(),
             }
 
+    # 10) TypeScript TS2305: Module '"..."' has no exported member 'X'
+    m_ts_exp = re.search(
+        r"([a-zA-Z0-9_./-]+\.tsx?)\(\d+,\d+\):\s*error\s+TS2305:\s*Module\s+['\"]([^'\"]+)['\"]\s+has no exported member\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
+        text,
+    )
+    if m_ts_exp:
+        consumer_rel, mod_spec, missing_sym = m_ts_exp.group(1).lstrip("./"), m_ts_exp.group(2).strip("'\""), m_ts_exp.group(3)
+        if mod_spec.startswith("."):
+            base_dir = (ws / consumer_rel).parent
+            for suffix in (".ts", ".tsx", "/index.ts", "/index.tsx", ""):
+                cand = (base_dir / (mod_spec.removesuffix(".js") + suffix)).resolve()
+                if cand.is_file():
+                    try:
+                        src_rel = cand.relative_to(ws).as_posix()
+                    except ValueError:
+                        src_rel = ""
+                    if src_rel and src_rel not in targets_norm:
+                        return {
+                            "kind": "ts_missing_export",
+                            "source_file": src_rel,
+                            "consumer_file": consumer_rel,
+                            "symbol": src_rel,
+                            "missing_member": f"exportar `{missing_sym}` (TS2305)",
+                        }
+                    break
+
+    # 11) TypeScript TS2339: Property 'X' does not exist on type 'Y'
+    m_ts_prop = re.search(
+        r"([a-zA-Z0-9_./-]+\.tsx?)\(\d+,\d+\):\s*error\s+TS2339:\s*Property\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s+does not exist on type\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
+        text,
+    )
+    if m_ts_prop:
+        consumer_rel, prop_name, type_name = m_ts_prop.group(1).lstrip("./"), m_ts_prop.group(2), m_ts_prop.group(3)
+        src_rel = _find_ts_type_file(workspace_path, type_name)
+        if src_rel and src_rel not in targets_norm:
+            return {
+                "kind": "ts_missing_property",
+                "source_file": src_rel,
+                "consumer_file": consumer_rel,
+                "symbol": type_name,
+                "missing_member": f"propiedad `{prop_name}` en tipo `{type_name}` (TS2339)",
+            }
+
     return None
 
 
@@ -449,16 +514,18 @@ def _detect_missing_dependency(error_output: str, workspace_path: str) -> Option
             "error": text[-1800:],
         }
 
-    # 2) Node / JavaScript / TypeScript
+    # 2) Node / JavaScript / TypeScript (detecta pnpm vs npm automáticamente)
     m_node = re.search(r"Cannot find (?:module|package) ['\"]([^'./][^'\"]*)['\"]", text)
     if m_node:
         pkg = m_node.group(1).strip()
         if not pkg.startswith("@/"):
+            use_pnpm = (ws / "pnpm-lock.yaml").exists() or (shutil.which("pnpm") and not shutil.which("npm"))
+            node_install = f"pnpm add {pkg}" if use_pnpm else f"npm install {pkg}"
             return {
                 "ecosystem": "Node.js",
                 "package": pkg,
-                "install_command": f"cd {workspace_path} && npm install {pkg}",
-                "hint": f"Falta el paquete npm '{pkg}' en node_modules.",
+                "install_command": f"cd {workspace_path} && {node_install}",
+                "hint": f"Falta el paquete '{pkg}' en node_modules.",
                 "error": text[-1800:],
             }
 

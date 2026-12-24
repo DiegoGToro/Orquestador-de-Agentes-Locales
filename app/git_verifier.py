@@ -162,12 +162,26 @@ def detect_toolchain_health(workspace_path: str, custom_command: str = "") -> di
         required_tools = ["go"]
     elif (root / "tsconfig.json").exists():
         stack = "TypeScript / Node"
-        command = command or "npx tsc --noEmit"
-        required_tools = ["node", "npm"]
+        has_local_tsc = (root / "node_modules" / ".bin" / "tsc").exists()
+        has_local_vitest = (root / "node_modules" / ".bin" / "vitest").exists()
+        pm = "pnpm" if ((root / "pnpm-lock.yaml").exists() and shutil.which("pnpm")) else (
+            "npm" if shutil.which("npm") else ("pnpm" if shutil.which("pnpm") else "npm")
+        )
+        if not command:
+            if has_local_tsc and has_local_vitest:
+                command = "./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vitest run"
+            elif has_local_tsc:
+                command = "./node_modules/.bin/tsc --noEmit"
+            else:
+                command = f"{pm} exec tsc --noEmit" if pm == "pnpm" else "npx tsc --noEmit"
+        required_tools = ["node"] if has_local_tsc else ["node", pm]
     elif (root / "package.json").exists():
         stack = "JavaScript / Node"
-        command = command or "npm run build"
-        required_tools = ["node", "npm"]
+        pm = "pnpm" if ((root / "pnpm-lock.yaml").exists() and shutil.which("pnpm")) else (
+            "npm" if shutil.which("npm") else ("pnpm" if shutil.which("pnpm") else "npm")
+        )
+        command = command or f"{pm} run build"
+        required_tools = ["node", pm]
     elif (root / "pyproject.toml").exists() or (root / "requirements.txt").exists() or any(root.glob("*.py")):
         stack = "Python"
         command = command or "python3 -m compileall -q ."
@@ -256,12 +270,15 @@ def run_verify_command(workspace_path: str, custom_command: str = "", timeout: i
             source="git",
             level="info",
         )
-        args = shlex.split(cmd_str)
-        # Si es ./mvnw o ./gradlew sin permiso +x, invocar con sh automáticamente
-        if args and args[0] in ("./mvnw", "./gradlew"):
-            script_path = root / args[0].removeprefix("./")
-            if script_path.exists() and not script_path.stat().st_mode & 0o111:
-                args = ["sh", *args]
+        if any(op in cmd_str for op in ("&&", "||", ";", "|")):
+            args = ["bash", "-lc", cmd_str]
+        else:
+            args = shlex.split(cmd_str)
+            # Si es ./mvnw o ./gradlew sin permiso +x, invocar con sh automáticamente
+            if args and args[0] in ("./mvnw", "./gradlew"):
+                script_path = root / args[0].removeprefix("./")
+                if script_path.exists() and not script_path.stat().st_mode & 0o111:
+                    args = ["sh", *args]
         rc, stdout, stderr = _run_cmd(args, root, timeout=timeout)
         combined = (stdout + "\n" + stderr).strip()
         if len(combined) > 6000:

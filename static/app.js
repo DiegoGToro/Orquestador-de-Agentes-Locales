@@ -1647,6 +1647,43 @@ function showMissingDependencyModal(task) {
       }
     };
   }
+  const btnInstall = $("btn-install-dep-now");
+  if (btnInstall) {
+    const cmdText = (dep.install_command || "").trim();
+    const isSudo = cmdText.includes("sudo ");
+    btnInstall.classList.toggle("hidden", !cmdText || isSudo);
+    btnInstall.disabled = false;
+    btnInstall.textContent = "⚡ Instalar y continuar secuencia";
+    btnInstall.onclick = async () => {
+      const proj = getActiveProject();
+      if (!proj) return;
+      btnInstall.disabled = true;
+      btnInstall.textContent = "⏳ Instalando dependencia...";
+      try {
+        const res = await api(`/api/projects/${proj.id}/install-dependency`, {
+          method: "POST",
+          body: JSON.stringify({ task_id: task.id, command: cmdText }),
+        });
+        if (!res.ok) {
+          if (errEl) errEl.textContent = res.output || "Error instalando dependencia.";
+          showToast("No se pudo instalar automáticamente. Revisa el error en el modal.", true);
+          btnInstall.disabled = false;
+          btnInstall.textContent = "⚡ Reintentar instalación";
+          return;
+        }
+        const idx = state.projects.findIndex((p) => p.id === proj.id);
+        if (idx >= 0 && res.project) state.projects[idx] = res.project;
+        closeModal("modal-missing-dep");
+        renderActiveProject();
+        showToast("Dependencia instalada y tarea desbloqueada. Reanudando secuencia...");
+        await startAutopilot();
+      } catch (err) {
+        showToast(err.message || "Error instalando dependencia.", true);
+        btnInstall.disabled = false;
+        btnInstall.textContent = "⚡ Instalar y continuar secuencia";
+      }
+    };
+  }
   openModal("modal-missing-dep");
 }
 
