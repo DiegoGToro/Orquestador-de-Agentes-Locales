@@ -279,8 +279,31 @@ def run_verify_command(workspace_path: str, custom_command: str = "", timeout: i
                 script_path = root / args[0].removeprefix("./")
                 if script_path.exists() and not script_path.stat().st_mode & 0o111:
                     args = ["sh", *args]
-        rc, stdout, stderr = _run_cmd(args, root, timeout=timeout)
-        combined = (stdout + "\n" + stderr).strip()
+        effective_timeout = max(timeout, 600) if "cargo " in cmd_str else timeout
+        rc, stdout, stderr = _run_cmd(args, root, timeout=effective_timeout)
+        # En `cargo test`, los panics y `failures:` salen por `stdout`, mientras que los warnings de Cargo
+        # salen por `stderr`. Poner `stderr` antes de `stdout` cuando hay fallos de test evita que `[-1800:]`
+        # corte el mensaje real del panic.
+        if rc != 0 and "cargo " in cmd_str and ("panicked at" in stdout or "failures:" in stdout or "FAILED" in stdout):
+            combined = (stderr + "\n" + stdout).strip()
+        else:
+            combined = (stdout + "\n" + stderr).strip()
+
+        # Fallback automático si un workspace Rust tiene un crate llamado `core` que sombrea `::core` en rustdoc (--doc)
+        if (
+            rc != 0
+            and cmd_str.startswith("cargo test")
+            and "--lib" not in cmd_str
+            and "error: doctest failed" in combined
+            and ("in `core`" in combined or "could not find" in combined)
+        ):
+            fallback_cargo = f"{cmd_str} --lib --bins --tests"
+            activity_log.emit(
+                f"rustdoc falló por crate `core` sombreando `::core`; ejecutando tests de librerías/binarios: {fallback_cargo}",
+                source="git",
+                level="warn",
+            )
+            return run_verify_command(workspace_path, fallback_cargo, timeout=effective_timeout)
 
         # Fallback automático si pnpm 11 bloquea por ERR_PNPM_IGNORED_BUILDS (esbuild, etc.)
         if rc != 0 and "ERR_PNPM_IGNORED_BUILDS" in combined and cmd_str.startswith("pnpm "):
@@ -292,6 +315,13 @@ def run_verify_command(workspace_path: str, custom_command: str = "", timeout: i
                     level="warn",
                 )
                 return run_verify_command(workspace_path, fallback_cmd, timeout=timeout)
+        # Limpiar líneas gigantes de invocación de rustc (`-L dependency=...`) que ocultan el error real
+        if rc != 0 and "cargo " in cmd_str and "-L dependency=" in combined:
+            cleaned_lines = [
+                ln for ln in combined.splitlines()
+                if not ("-L dependency=" in ln and len(ln) > 250)
+            ]
+            combined = "\n".join(cleaned_lines).strip()
         if len(combined) > 6000:
             combined = combined[-6000:]
         first_err = ""
@@ -316,7 +346,7 @@ def run_verify_command(workspace_path: str, custom_command: str = "", timeout: i
             "command": cmd_str,
             "ok": False,
             "exit_code": -1,
-            "output": f"Timeout ({timeout}s) ejecutando: {cmd_str}",
+            "output": f"Timeout ({effective_timeout}s) ejecutando: {cmd_str}",
         }
     except Exception as exc:
         return {

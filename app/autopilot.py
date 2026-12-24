@@ -538,7 +538,231 @@ def _detect_cross_file_mismatch(
                 "missing_member": f"campo o método `{member_name}` en struct `{struct_name}` (Rust)",
             }
 
+    # 16) Rust/Cargo: error al parsear o resolver targets en un Cargo.toml del workspace
+    m_cargo_parse = re.search(
+        r"error:\s*failed to parse manifest at `([^`]+Cargo\.toml)`",
+        text,
+    )
+    if not m_cargo_parse:
+        m_cargo_parse = re.search(
+            r"error:\s*can't find (?:bin|lib|example|test|bench)\s+`[^`]+`[^\n]*\n\s*-->\s*([^\s]+Cargo\.toml)",
+            text,
+        )
+    if m_cargo_parse:
+        raw_manifest = Path(m_cargo_parse.group(1)).expanduser()
+        try:
+            rel_manifest = raw_manifest.resolve().relative_to(ws).as_posix()
+        except Exception:
+            rel_manifest = "Cargo.toml"
+        if rel_manifest not in targets_norm:
+            caused_m = re.search(r"Caused by:\s*\n\s*(.+)", text)
+            if caused_m:
+                cause_detail = caused_m.group(1).strip()
+            else:
+                first_err_m = re.search(r"error:\s*(.+)", text)
+                cause_detail = first_err_m.group(1).strip() if first_err_m else "manifest Cargo.toml inválido"
+            return {
+                "kind": "cargo_manifest_error",
+                "source_file": rel_manifest,
+                "consumer_file": "",
+                "symbol": rel_manifest,
+                "missing_member": cause_detail,
+            }
+
+    # 17) Rust/Cargo: workspace member faltante (`failed to load manifest for workspace member`)
+    m_cargo_member = re.search(
+        r"failed to load manifest for workspace member `([^`]+)`",
+        text,
+    )
+    if m_cargo_member:
+        raw_member = Path(m_cargo_member.group(1)).expanduser()
+        try:
+            rel_member = raw_member.resolve().relative_to(ws).as_posix().rstrip("/")
+        except Exception:
+            rel_member = ""
+        member_cargo = f"{rel_member}/Cargo.toml" if rel_member else ""
+        member_active = bool(
+            rel_member
+            and (
+                any(t.startswith(rel_member + "/") for t in targets_norm)
+                or (ws / rel_member / "src").is_dir()
+            )
+        )
+        if member_active and member_cargo and member_cargo not in targets_norm:
+            return {
+                "kind": "cargo_missing_member_manifest",
+                "source_file": member_cargo,
+                "consumer_file": "Cargo.toml",
+                "symbol": rel_member,
+                "missing_member": f"manifiesto [package] para el crate miembro `{rel_member}`",
+                "allow_create": True,
+            }
+        if "Cargo.toml" not in targets_norm and (ws / "Cargo.toml").is_file():
+            return {
+                "kind": "cargo_workspace_members",
+                "source_file": "Cargo.toml",
+                "consumer_file": "",
+                "symbol": "Cargo.toml",
+                "missing_member": f"eliminar `{rel_member}` de [workspace].members porque aún no existe en disco",
+            }
+
+    # 18) Rust/Cargo: dependencia o feature inexistente en crates.io (`no matching package named` / `does not have feature`)
+    m_cargo_dep = re.search(
+        r"(?:no matching package named `([^`]+)` found|does not have feature `([^`]+)`|failed to select a version for (?:the requirement )?`([^`]+)`)",
+        text,
+    )
+    if m_cargo_dep:
+        bad_token = next((g for g in m_cargo_dep.groups() if g), "")
+        if bad_token:
+            dep_key = bad_token.split()[0].strip()
+            candidate_manifests = [ws / "Cargo.toml", *sorted(ws.glob("crates/*/Cargo.toml"))]
+            for mf in candidate_manifests:
+                if mf.is_file():
+                    try:
+                        mf_txt = mf.read_text(encoding="utf-8", errors="ignore")
+                    except Exception:
+                        continue
+                    if dep_key in mf_txt:
+                        rel_mf = mf.relative_to(ws).as_posix()
+                        if rel_mf not in targets_norm:
+                            return {
+                                "kind": "cargo_dependency_error",
+                                "source_file": rel_mf,
+                                "consumer_file": "",
+                                "symbol": rel_mf,
+                                "missing_member": f"corregir o eliminar dependencia/feature inválida `{bad_token}`",
+                            }
+
+    # 19) Rust: error[E0432]/E0433 import(s) no resuelto(s) desde otro crate del workspace
+    m_rs_imp = re.search(
+        r"error\[E043[23]\]:\s*(?:unresolved imports?|failed to resolve: could not find)\s+`([a-zA-Z_][a-zA-Z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)`",
+        text,
+    )
+    if m_rs_imp:
+        crate_mod, missing_item = m_rs_imp.group(1), m_rs_imp.group(2)
+        # Detectar primero qué crate consumidor falló (`--> crates/<consumer>/src/...`)
+        m_cons_rs = re.search(r"-->\s*(crates/[A-Za-z0-9_-]+)/src/[^\s:]+", text)
+        consumer_crate_dir = m_cons_rs.group(1) if m_cons_rs else ""
+        for cand_dir in (crate_mod, crate_mod.replace("_", "-"), crate_mod.removeprefix("metal_")):
+            cand_lib = ws / "crates" / cand_dir / "src" / "lib.rs"
+            if cand_lib.is_file():
+                # Si el crate consumidor tiene Cargo.toml pero NO declara dependencia sobre `crate_mod`,
+                # el problema está en el Cargo.toml del consumidor, no en `cand_lib`!
+                if consumer_crate_dir and consumer_crate_dir != f"crates/{cand_dir}":
+                    cons_cargo = ws / consumer_crate_dir / "Cargo.toml"
+                    if cons_cargo.is_file():
+                        cons_cargo_txt = cons_cargo.read_text(encoding="utf-8", errors="ignore")
+                        if not re.search(rf"(?m)^\s*{re.escape(crate_mod)}\s*=", cons_cargo_txt) and f"{crate_mod}.workspace" not in cons_cargo_txt:
+                            rel_cons_cargo = f"{consumer_crate_dir}/Cargo.toml"
+                            if rel_cons_cargo not in targets_norm:
+                                return {
+                                    "kind": "cargo_dependency_error",
+                                    "source_file": rel_cons_cargo,
+                                    "consumer_file": "",
+                                    "symbol": rel_cons_cargo,
+                                    "missing_member": f"agregar dependencia `{crate_mod} = {{ path = \"../{cand_dir}\" }}` (o `{crate_mod}.workspace = true`) en `[dependencies]` y usar `.workspace = true` para alinear versiones con el root `Cargo.toml`",
+                                }
+                rel_lib = cand_lib.relative_to(ws).as_posix()
+                if rel_lib not in targets_norm:
+                    return {
+                        "kind": "rust_missing_export",
+                        "source_file": rel_lib,
+                        "consumer_file": "",
+                        "symbol": crate_mod,
+                        "missing_member": f"exportar `pub` `{missing_item}` desde `{rel_lib}`",
+                    }
+                break
+
+    # 20) Rust/RON/JSON: desajuste de esquema entre archivo de datos (.ron/.json) y su parser en `target_files`
+    if re.search(r"SpannedError\s*\{|ron::error|Error::Expected|missing field `[^`]+`", text):
+        for t_rel in targets_norm:
+            t_path = ws / t_rel
+            if t_path.is_file():
+                try:
+                    t_txt = t_path.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                for m_asset in re.finditer(r"([A-Za-z0-9_./-]+\.(?:ron|json|ya?ml))", t_txt):
+                    cand_asset = m_asset.group(1).lstrip("./")
+                    # Resolver rutas relativas como "../../assets/data/arena01.ron" o "assets/data/arena01.ron"
+                    while cand_asset.startswith("../"):
+                        cand_asset = cand_asset[3:]
+                    if (ws / cand_asset).is_file() and cand_asset not in targets_norm:
+                        return {
+                            "kind": "data_schema_mismatch",
+                            "source_file": cand_asset,
+                            "consumer_file": t_rel,
+                            "symbol": cand_asset,
+                            "missing_member": f"alinear el formato/esquema de `{cand_asset}` con los structs `Deserialize` definidos en `{t_rel}`",
+                        }
+
+    # 21) Rust: error[E0277] trait no implementado (ej. `the trait Deserialize<'_> is not implemented for Vehicle`)
+    m_rs_trait = re.search(
+        r"the trait `([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?` is not implemented for `([A-Za-z_][A-Za-z0-9_]*)`",
+        text,
+    )
+    if m_rs_trait:
+        trait_name, type_name = m_rs_trait.group(1), m_rs_trait.group(2)
+        src_rel = _find_symbol_file_by_ext(workspace_path, type_name, ("*.rs",), r"\b(?:struct|enum)\s+{sym}\b")
+        if src_rel and src_rel not in targets_norm:
+            return {
+                "kind": "rust_missing_trait",
+                "source_file": src_rel,
+                "consumer_file": "",
+                "symbol": type_name,
+                "missing_member": f"agregar `#[derive(..., {trait_name})]` (y `Serialize, Deserialize` si aplica) en `{type_name}` y sus tipos hijos en `{src_rel}`",
+            }
+
     return None
+
+
+def _verify_cargo_toml_file(workspace_path: str, rel_path: str) -> dict:
+    """Valida sintaxis TOML y reglas estructurales básicas de un Cargo.toml (virtual workspace vs crate miembro)."""
+    import tomllib
+
+    ws = Path(workspace_path).expanduser().resolve()
+    target = ws / rel_path
+    if not target.is_file():
+        return {"ok": False, "command": f"toml-check {rel_path}", "output": f"No existe {rel_path}"}
+    try:
+        data = tomllib.loads(target.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return {"ok": False, "command": f"toml-check {rel_path}", "output": f"TOML inválido en {rel_path}: {exc}"}
+
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if norm == "Cargo.toml" and "workspace" in data:
+        # Si no hay src/ en la raíz del proyecto, DEBE ser un virtual workspace puro (sin [package], [[bin]], [lib], [dependencies])
+        if not (ws / "src").is_dir():
+            illegal = [k for k in ("package", "bin", "lib", "dependencies", "dev-dependencies", "build-dependencies") if k in data]
+            if illegal:
+                return {
+                    "ok": False,
+                    "command": f"toml-check {rel_path}",
+                    "output": f"Manifest virtual `Cargo.toml` (sin carpeta `src/` raíz) no puede contener secciones {illegal}. Usa SOLO `[workspace]`, `[workspace.package]`, `[workspace.dependencies]` y `[profile.*]`.",
+                }
+        members = (data.get("workspace") or {}).get("members") or []
+        missing_members = [m for m in members if isinstance(m, str) and "*" not in m and not (ws / m / "Cargo.toml").is_file()]
+        if missing_members:
+            return {
+                "ok": False,
+                "command": f"toml-check {rel_path}",
+                "output": f"[workspace].members lista crates que no existen en disco todavía: {missing_members}. Incluye SOLO crates con Cargo.toml existente.",
+            }
+    elif norm != "Cargo.toml":
+        if "workspace" in data:
+            return {
+                "ok": False,
+                "command": f"toml-check {rel_path}",
+                "output": f"Crate miembro `{rel_path}` no debe declarar `[workspace]`; debe declarar `[package]`.",
+            }
+        if "package" not in data:
+            return {
+                "ok": False,
+                "command": f"toml-check {rel_path}",
+                "output": f"Crate miembro `{rel_path}` debe declarar `[package]` con `name`, `version` y `edition`.",
+            }
+
+    return {"ok": True, "command": f"toml-check {rel_path}", "output": ""}
 
 
 def _extract_import_contract_hint(error_output: str, workspace_path: str) -> tuple[str, Optional[str]]:
@@ -1080,10 +1304,11 @@ class AutopilotManager:
         *,
         has_gemini_key: bool,
         escalate_on_fail: bool,
+        upgrade_local_model: str = "",
     ) -> list[tuple[str, str]]:
         """
         Devuelve la escalera de intentos para una tarea:
-        Ej: (ollama, 1.5b) -> (ollama, 3b) -> (gemini, sticky)
+        Ej: (ollama, 3b) -> (ollama, 7b en gpu_ram) -> (gemini, sticky) x3
         """
         ladder: list[tuple[str, str]] = []
         primary = task.active_model or "qwen2.5-coder:3b"
@@ -1092,20 +1317,22 @@ class AutopilotManager:
             if has_gemini_key:
                 ladder.append(("gemini", "gemini"))
                 ladder.append(("gemini", "gemini"))
+                ladder.append(("gemini", "gemini"))
             else:
                 ladder.append(("ollama", "qwen2.5-coder:3b"))
             return ladder
 
         ladder.append(("ollama", primary))
-        # Si empezó con 1.5b, el segundo intento sube a 3b; si empezó con 3b, reintenta en 3b con el error del compilador
-        if "1.5b" in primary:
+        if upgrade_local_model and upgrade_local_model != primary:
+            ladder.append(("ollama", upgrade_local_model))
+        elif "1.5b" in primary:
             ladder.append(("ollama", "qwen2.5-coder:3b"))
         else:
             ladder.append(("ollama", primary))
 
         if escalate_on_fail and has_gemini_key:
             ladder.append(("gemini", "gemini"))
-            # 1 intento extra de autocorrección si el primer intento en Gemini falla verificación/import
+            ladder.append(("gemini", "gemini"))
             ladder.append(("gemini", "gemini"))
 
         return ladder
@@ -1365,6 +1592,7 @@ class AutopilotManager:
         settings,
         st: AutopilotState,
         parent_snapshot: Optional[dict] = None,
+        repeat_count: int = 0,
     ) -> bool:
         """
         Ejecuta una auto-reparación cruzada usando EXCLUSIVAMENTE Ollama local sobre un archivo
@@ -1384,8 +1612,9 @@ class AutopilotManager:
 
         src_line_count = len(src_path.read_text(encoding="utf-8", errors="ignore").splitlines()) if src_path.is_file() else 0
         repair_model = task.active_model if (task.active_model and task.active_model != "gemini") else ""
-        # Si el archivo a reparar es grande (>80 líneas) y estamos en gpu_ram, preferir el coder local más capaz (ej. 7b)
-        if not repair_model or (project.compute_mode == "gpu_ram" and src_line_count > 80 and "7b" not in repair_model):
+        # Si el archivo a reparar es grande (>80 líneas) o ya falló un intento previo sobre el mismo archivo (`repeat_count >= 1`)
+        # en modo `gpu_ram`, subir al coder local más capaz (ej. 7b).
+        if not repair_model or (project.compute_mode == "gpu_ram" and (src_line_count > 80 or repeat_count >= 1) and "7b" not in repair_model):
             ollama = OllamaClient(settings.ollama_base_url)
             ost = await ollama.get_status()
             models = ost.get("models", [])
@@ -1411,7 +1640,65 @@ class AutopilotManager:
             if src_path.is_file()
             else "// (Este archivo aún no existe en el workspace — créalo completo desde cero respetando los contratos del proyecto)"
         )
+        ext = Path(source_rel).suffix.lower()
+        code_lang = {
+            ".py": "python",
+            ".rs": "rust",
+            ".toml": "toml",
+            ".ts": "typescript",
+            ".tsx": "tsx",
+            ".js": "javascript",
+            ".go": "go",
+            ".java": "java",
+            ".json": "json",
+        }.get(ext, "")
+
         extra_sections: list[str] = []
+        if source_rel.endswith(".ron"):
+            extra_sections.append(
+                "REGLAS ESTRICTAS DE SINTAXIS RON 0.8 (`ron::from_str`):\n"
+                "- `Vec<T>` SIEMPRE va entre corchetes `[ ... ]`.\n"
+                "- Arrays de tamaño fijo `[f32; 2]`, `[f32; 3]` y tuplas SIEMPRE van entre paréntesis `(64.0, 64.0)` (NUNCA `[64.0, 64.0]`).\n"
+                "- Structs con campos nombrados van como `(campo1: valor1, campo2: valor2)` (o `NombreStruct(campo1: valor1)`).\n"
+                "- Alinea TODOS los nombres de campos y tipos con el struct `#[derive(Deserialize)]` del archivo consumidor."
+            )
+        if source_rel.endswith("Cargo.toml"):
+            existing_crates = sorted(
+                p.parent.relative_to(ws).as_posix()
+                for p in ws.glob("crates/*/Cargo.toml")
+                if p.is_file()
+            )
+            existing_src_crates = sorted(
+                p.parent.relative_to(ws).as_posix()
+                for p in ws.glob("crates/*/src")
+                if p.is_dir()
+            )
+            if source_rel == "Cargo.toml":
+                extra_sections.append(
+                    "REGLAS ESTRICTAS DE CARGO WORKSPACE VIRTUAL (`Cargo.toml` raíz):\n"
+                    f"- Crates existentes con `Cargo.toml` en disco AHORA: {existing_crates or ['(ninguno aún)']}\n"
+                    f"- Crates con carpeta `src/` en disco AHORA: {existing_src_crates or ['(ninguno aún)']}\n"
+                    "- `[workspace]` debe tener `resolver = \"2\"` y `members = [...]` listando ÚNICAMENTE los crates que YA tienen `Cargo.toml` en disco.\n"
+                    "- PROHIBIDO incluir `[package]`, `[dependencies]` o `[[bin]]` en un `Cargo.toml` virtual de workspace (usa `[workspace.dependencies]` si compartes dependencias).\n"
+                    "- Usa SOLO crates reales de crates.io (NUNCA paquetes de Python como `pydantic`)."
+                )
+            else:
+                crate_name = Path(source_rel).parent.name
+                root_cargo_txt = ""
+                if (ws / "Cargo.toml").is_file():
+                    root_cargo_txt = (ws / "Cargo.toml").read_text(encoding="utf-8", errors="ignore")[:1800]
+                extra_sections.append(
+                    f"REGLAS ESTRICTAS DE CRATE MIEMBRO (`{source_rel}`):\n"
+                    f"- Debe tener `[package]` con `name = \"{crate_name}\"`, `version = \"0.1.0\"`, `edition = \"2021\"`.\n"
+                    "- PROHIBIDO incluir `[workspace]` en un crate miembro.\n"
+                    "- En `[dependencies]`, HEREDA SIEMPRE las versiones del root `Cargo.toml` usando `dep.workspace = true` (ej. `bevy.workspace = true`, `serde.workspace = true`, `ron.workspace = true`, `core.workspace = true`) o `{ path = \"../<crate>\" }` para crates locales. NUNCA pongas una versión distinta de `bevy`/`ron`/`serde` a la del root `Cargo.toml`.\n"
+                    "- Incluye en `[dependencies]` TODOS los crates locales o externos importados con `use ...` en este crate."
+                    + (f"\n\nROOT `Cargo.toml` ACTUAL (referencia de `[workspace.dependencies]`):\n```toml\n{root_cargo_txt}\n```" if root_cargo_txt else "")
+                )
+            if project.specification:
+                extra_sections.append(
+                    f"STACK DEL PROYECTO (extracto de especificación):\n{project.specification[:1200]}"
+                )
         undef_in_src = _find_undefined_python_names(src_content) if (source_rel.endswith(".py") and src_path.is_file()) else []
         if undef_in_src:
             extra_sections.append(
@@ -1424,7 +1711,8 @@ class AutopilotManager:
             extra_sections.append(f"MAPA VIVO DE CONTRATOS DEL WORKSPACE (para saber de dónde importar cada símbolo):\n{sym_map}")
         if consumer_rel and (ws / consumer_rel).is_file():
             cons_txt = (ws / consumer_rel).read_text(encoding="utf-8", errors="ignore")[:4500]
-            extra_sections.append(f"ARCHIVO CONSUMIDOR QUE FALLÓ (`{consumer_rel}`):\n```python\n{cons_txt}\n```")
+            cons_lang = "toml" if consumer_rel.endswith(".toml") else ("rust" if consumer_rel.endswith(".rs") else code_lang)
+            extra_sections.append(f"ARCHIVO CONSUMIDOR QUE FALLÓ (`{consumer_rel}`):\n```{cons_lang}\n{cons_txt}\n```")
 
         sibling = "app/schemas.py" if source_rel.endswith("models.py") else ("app/models.py" if source_rel.endswith("schemas.py") else "")
         if sibling and sibling != consumer_rel and (ws / sibling).is_file():
@@ -1435,23 +1723,28 @@ class AutopilotManager:
             f"PROYECTO: {project.name}\n\n"
             f"TAREA DE AUTO-REPARACIÓN DE CONTRATO EN `{source_rel}`:\n"
             f"Al ejecutar las pruebas de la tarea `{task.title}`, ocurrió un desajuste de contrato "
-            f"porque `{source_rel}` no define `{symbol}.{missing_member}` (u otros campos/columnas que espera `{consumer_rel or 'el proyecto'}`).\n\n"
+            f"en `{source_rel}`: `{symbol}` -> {missing_member}.\n\n"
             f"ERROR EXACTO:\n{err_tail[-1200:]}\n\n"
-            f"CONTENIDO ACTUAL DE `{source_rel}`:\n```python\n{src_content}\n```\n\n"
+            f"CONTENIDO ACTUAL DE `{source_rel}`:\n```{code_lang}\n{src_content}\n```\n\n"
             + ("\n\n".join(extra_sections) + "\n\n" if extra_sections else "")
             + f"INSTRUCCIONES:\n"
-            f"1. Actualiza `{source_rel}` agregando/alineando `{symbol}.{missing_member}` y cualquier otra columna/campo/relación que el archivo consumidor necesite.\n"
-            f"2. Conserva compatibilidad con el resto del proyecto (usa valores por defecto o nullable=True si agregas columnas auxiliares).\n"
-            f"3. Devuelve ÚNICAMENTE el archivo `{source_rel}` COMPLETO en un bloque:\n"
+            f"1. Corrige `{source_rel}` resolviendo el error exacto reportado arriba y manteniendo compatibilidad con el resto del proyecto.\n"
+            f"2. Devuelve ÚNICAMENTE el archivo `{source_rel}` COMPLETO en un bloque:\n"
             f"<<<FILE: {source_rel}>>>\n...código completo...\n<<<END_FILE>>>"
         )
 
         repair_ctx = max(task.num_ctx, 6144) if project.compute_mode == "gpu_ram" else task.num_ctx
         repair_feedback = ""
         has_gemini = bool((settings.gemini_api_key or "").strip())
-        repair_ladder: list[tuple[str, str]] = [("ollama", repair_model), ("ollama", repair_model)]
-        if has_gemini:
-            repair_ladder.append(("gemini", project.active_gemini_model or project.gemini_model or settings.gemini_default_model))
+        if repeat_count >= 2 and has_gemini:
+            # Si ya fallaron 2 reparaciones locales sobre el mismo archivo, ir directo a Gemini
+            repair_ladder: list[tuple[str, str]] = [
+                ("gemini", project.active_gemini_model or project.gemini_model or settings.gemini_default_model)
+            ]
+        else:
+            repair_ladder = [("ollama", repair_model), ("ollama", repair_model)]
+            if has_gemini:
+                repair_ladder.append(("gemini", project.active_gemini_model or project.gemini_model or settings.gemini_default_model))
 
         for rep_try, (rep_provider, rep_model) in enumerate(repair_ladder, start=1):
             prompt_to_send = repair_prompt + (
@@ -1510,6 +1803,8 @@ class AutopilotManager:
             py_chk = await asyncio.to_thread(_verify_python_written_files, project.workspace_path, [source_rel])
             if py_chk.get("ok", True) and source_rel.endswith((".ts", ".tsx")):
                 py_chk = await asyncio.to_thread(_verify_ts_single_file, project.workspace_path, source_rel)
+            if py_chk.get("ok", True) and source_rel.endswith("Cargo.toml"):
+                py_chk = await asyncio.to_thread(_verify_cargo_toml_file, project.workspace_path, source_rel)
             if not py_chk.get("ok", True):
                 restore_files(project.workspace_path, rep_snapshot)
                 chk_err = (py_chk.get("output") or "").strip()[-800:]
@@ -1531,7 +1826,16 @@ class AutopilotManager:
                 source=rep_provider,
                 level="ok",
             )
-            if parent_snapshot is not None:
+        # Los manifiestos Cargo.toml y archivos de datos (.ron/.json) ya reparados NO deben revertirse
+        # si la tarea padre necesita otro reintento.
+            preserve_across_retries = mismatch.get("kind") in (
+                "cargo_manifest_error",
+                "cargo_missing_member_manifest",
+                "cargo_workspace_members",
+                "cargo_dependency_error",
+                "data_schema_mismatch",
+            )
+            if parent_snapshot is not None and not preserve_across_retries:
                 for k, v in rep_snapshot.items():
                     if k not in parent_snapshot:
                         parent_snapshot[k] = v
@@ -1549,10 +1853,26 @@ class AutopilotManager:
     ) -> bool:
         settings = self.storage.load_settings()
         has_gemini = bool(settings.gemini_api_key.strip())
+        upgrade_local_model = ""
+        if project.compute_mode == "gpu_ram" and task.active_model and task.active_model != "gemini":
+            if any(tag in task.active_model for tag in ("1.5b", "3b")):
+                try:
+                    ost = await OllamaClient(settings.ollama_base_url).get_status()
+                    coders = [
+                        m for m in ost.get("models", [])
+                        if ("coder" in m["name"].lower() or "code" in m["name"].lower())
+                        and m["name"] != task.active_model
+                    ]
+                    if coders:
+                        coders.sort(key=lambda x: x["size_gb"], reverse=True)
+                        upgrade_local_model = coders[0]["name"]
+                except Exception:
+                    pass
         ladder = self._build_attempt_ladder(
             task,
             has_gemini_key=has_gemini,
             escalate_on_fail=escalate_on_fail,
+            upgrade_local_model=upgrade_local_model,
         )
 
         # Verificar y reclamar Issue en GitHub Scrum (anti-pisada con colegas)
@@ -1676,16 +1996,35 @@ class AutopilotManager:
             self.storage.save_project(project)
 
             if not real_proposals:
-                activity_log.emit(
-                    f"{tag} El modelo no produjo cambios reales en los archivos ({len(proposals)} bloques sin diff). Escalando al siguiente intento...",
-                    source="audit",
-                    level="warn",
-                )
-                feedback = (
-                    "Tu respuesta anterior NO modificó realmente el archivo objetivo (quedó idéntico o sin formato <<<FILE: ruta>>> ... <<<END_FILE>>>). "
-                    "Aplica los cambios exactos solicitados y entrega el archivo COMPLETO."
-                )
-                continue
+                # Si el modelo entregó bloques válidos para `target_files` que YA existen en disco con contenido idéntico
+                # (ej. tras una interrupción previa o cuando el error real está en otro archivo como Cargo.toml),
+                # permitir continuar hacia verificación y auto-reparación cruzada en lugar de descartar el intento.
+                ws_chk = Path(project.workspace_path).expanduser().resolve()
+                target_set_chk = {t.strip().lstrip("./") for t in (task.target_files or []) if t.strip()}
+                matching_existing = [
+                    p for p in proposals
+                    if (not target_set_chk or p.path.lstrip("./") in target_set_chk)
+                    and (ws_chk / p.path.lstrip("./")).is_file()
+                    and (ws_chk / p.path.lstrip("./")).stat().st_size > 0
+                ]
+                if matching_existing:
+                    activity_log.emit(
+                        f"{tag} Archivo ya presente e idéntico en disco ({', '.join(p.path for p in matching_existing)}). Ejecutando verificación y auto-reparación cruzada...",
+                        source="audit",
+                        level="info",
+                    )
+                    real_proposals = matching_existing
+                else:
+                    activity_log.emit(
+                        f"{tag} El modelo no produjo cambios reales en los archivos ({len(proposals)} bloques sin diff). Escalando al siguiente intento...",
+                        source="audit",
+                        level="warn",
+                    )
+                    feedback = (
+                        "Tu respuesta anterior NO modificó realmente el archivo objetivo (quedó idéntico o sin formato <<<FILE: ruta>>> ... <<<END_FILE>>>). "
+                        "Aplica los cambios exactos solicitados y entrega el archivo COMPLETO."
+                    )
+                    continue
 
             # Guardar snapshot antes de escribir en disco para rollback seguro
             snapshot = snapshot_files(project.workspace_path, [p.path for p in real_proposals])
@@ -1801,6 +2140,60 @@ class AutopilotManager:
                         "output": py_check.get("output", ""),
                     }
                 else:
+                    # En Cargo Workspaces: si esta tarea escribió `crates/<nombre>/src/*.rs` y aún no existe
+                    # `crates/<nombre>/Cargo.toml` o no está registrado en root `Cargo.toml`, auto-crearlo/registrarlo
+                    # con Ollama local antes de correr `cargo test --workspace` para que el nuevo crate sí se compile.
+                    ws_root = Path(project.workspace_path).expanduser().resolve()
+                    root_cargo = ws_root / "Cargo.toml"
+                    if root_cargo.is_file():
+                        seen_crates: set[str] = set()
+                        for w_rel in list(written):
+                            m_crate = re.match(r"^(crates/[A-Za-z0-9_-]+)/src/.+\.rs$", w_rel.replace("\\", "/").lstrip("./"))
+                            if not m_crate:
+                                continue
+                            crate_dir = m_crate.group(1)
+                            if crate_dir in seen_crates:
+                                continue
+                            seen_crates.add(crate_dir)
+                            member_toml = f"{crate_dir}/Cargo.toml"
+                            if not (ws_root / member_toml).is_file():
+                                await self._attempt_cross_file_repair(
+                                    project,
+                                    task,
+                                    {
+                                        "kind": "cargo_missing_member_manifest",
+                                        "source_file": member_toml,
+                                        "consumer_file": w_rel,
+                                        "symbol": crate_dir,
+                                        "missing_member": f"manifiesto [package] y [dependencies] para `{crate_dir}` acorde a `{w_rel}`",
+                                        "allow_create": True,
+                                    },
+                                    f"Nuevo crate `{crate_dir}` creado en `{w_rel}` sin `{member_toml}`.",
+                                    settings,
+                                    st,
+                                    parent_snapshot=snapshot,
+                                )
+                            if (ws_root / member_toml).is_file():
+                                try:
+                                    root_txt = root_cargo.read_text(encoding="utf-8", errors="ignore")
+                                except Exception:
+                                    root_txt = ""
+                                if f'"{crate_dir}"' not in root_txt and f"'{crate_dir}'" not in root_txt:
+                                    await self._attempt_cross_file_repair(
+                                        project,
+                                        task,
+                                        {
+                                            "kind": "cargo_workspace_members",
+                                            "source_file": "Cargo.toml",
+                                            "consumer_file": member_toml,
+                                            "symbol": "Cargo.toml",
+                                            "missing_member": f"agregar `\"{crate_dir}\"` a `[workspace].members`",
+                                        },
+                                        f"El crate `{crate_dir}` ya tiene `{member_toml}` pero falta en `[workspace].members` de `Cargo.toml`.",
+                                        settings,
+                                        st,
+                                        parent_snapshot=snapshot,
+                                    )
                     verify_res = await asyncio.to_thread(
                         run_verify_command,
                         project.workspace_path,
@@ -1811,6 +2204,7 @@ class AutopilotManager:
                 err_tail = (verify_res.get("output") or "")[-1800:]
 
                 # Auto-reparación cruzada en Ollama local si el error está en otro archivo del workspace (ej. app/models.py)
+                repaired_file_counts: dict[str, int] = {}
                 while cross_repairs_done < 4 and not verify_res.get("ok", True):
                     mismatch = _detect_cross_file_mismatch(
                         err_tail,
@@ -1821,6 +2215,9 @@ class AutopilotManager:
                     if not mismatch:
                         break
                     cross_repairs_done += 1
+                    src_f = mismatch["source_file"]
+                    prev_repeats = repaired_file_counts.get(src_f, 0)
+                    repaired_file_counts[src_f] = prev_repeats + 1
                     repaired = await self._attempt_cross_file_repair(
                         project,
                         task,
@@ -1829,6 +2226,7 @@ class AutopilotManager:
                         settings,
                         st,
                         parent_snapshot=snapshot,
+                        repeat_count=prev_repeats,
                     )
                     if not repaired:
                         break
