@@ -204,6 +204,125 @@ def parse_issue_body_to_task_fields(body: str) -> dict:
     }
 
 
+def _sanitize_repo_name(name: str) -> str:
+    """Convierte el nombre del proyecto en un slug seguro para GitHub (letras, números, guiones)."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-.")
+    return cleaned or "proyecto-ia"
+
+
+def ensure_github_repo_for_project(
+    project: Project,
+    *,
+    visibility: str = "private",
+) -> dict:
+    """
+    Si GitHub CLI (`gh`) está autenticado en el sistema y el workspace aún no tiene remote
+    en GitHub, inicializa Git (si hace falta), crea el repositorio en GitHub y hace push inicial.
+    """
+    from pathlib import Path
+
+    gh_status = get_gh_cli_status(force_refresh=True)
+    if not gh_status["installed"] or not gh_status["authenticated"]:
+        raise RuntimeError(gh_status.get("hint") or "GitHub CLI (gh) no está autenticado en el sistema.")
+
+    ws = Path(project.workspace_path).expanduser().resolve()
+    if not ws.exists():
+        ws.mkdir(parents=True, exist_ok=True)
+
+    # 1) Si no existe .git, inicializar repositorio local y commit inicial
+    if not (ws / ".git").exists():
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), capture_output=True, text=True, timeout=15)
+        subprocess.run(["git", "add", "."], cwd=str(ws), capture_output=True, text=True, timeout=15)
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(ws), capture_output=True, text=True, timeout=10)
+        if st.stdout.strip():
+            subprocess.run(
+                ["git", "commit", "-m", f"chore: inicializar repositorio {project.name}"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+    # Verificar si ya existe al menos un commit (requerido para --push)
+    has_commit = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(ws), capture_output=True, text=True, timeout=10).returncode == 0
+    if not has_commit:
+        readme = ws / "README.md"
+        if not readme.exists():
+            readme.write_text(f"# {project.name}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), capture_output=True, text=True, timeout=15)
+        subprocess.run(
+            ["git", "commit", "-m", f"chore: commit inicial de {project.name}"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    repo_slug_name = _sanitize_repo_name(project.name)
+    vis_flag = "--public" if visibility == "public" else "--private"
+    activity_log.emit(
+        f"Creando repositorio GitHub '{repo_slug_name}' ({visibility}) automáticamente con gh CLI...",
+        source="git",
+        level="info",
+    )
+    rc, out, err = _run_gh(
+        [
+            "repo", "create", repo_slug_name,
+            vis_flag,
+            "--source", str(ws),
+            "--remote", "origin",
+            "--push",
+        ],
+        timeout=45,
+    )
+    if rc != 0:
+        err_msg = (err or out or "").strip()
+        # Si el repo ya existía en la cuenta, vincular remote origin y hacer push
+        if "already exists" in err_msg.lower() and gh_status.get("account"):
+            full_slug = f"{gh_status['account']}/{repo_slug_name}"
+            subprocess.run(
+                ["git", "remote", "add", "origin", f"git@github.com:{full_slug}.git"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            subprocess.run(
+                ["git", "push", "-u", "origin", "HEAD"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            activity_log.emit(
+                f"Repositorio existente '{full_slug}' vinculado y sincronizado automáticamente.",
+                source="git",
+                level="ok",
+            )
+            return {
+                "created": False,
+                "repo_name": full_slug,
+                "repo_url": f"https://github.com/{full_slug}",
+            }
+        raise RuntimeError(f"No se pudo crear el repositorio en GitHub: {err_msg}")
+
+    account = gh_status.get("account") or ""
+    full_slug = f"{account}/{repo_slug_name}" if account else repo_slug_name
+    m_url = re.search(r"https://github\.com/([^\s]+)", out + "\n" + err)
+    if m_url:
+        full_slug = m_url.group(1).strip().rstrip("/")
+    activity_log.emit(
+        f"✅ Repositorio GitHub '{full_slug}' creado y conectado automáticamente.",
+        source="git",
+        level="ok",
+    )
+    return {
+        "created": True,
+        "repo_name": full_slug,
+        "repo_url": f"https://github.com/{full_slug}",
+    }
+
+
 def publish_tasks_to_github(project: Project, repo_slug: str) -> dict:
     """
     Publica las tareas en GitHub Scrum con jerarquía Épica (Tarea Padre) -> Sub-tareas atómicas:

@@ -281,6 +281,17 @@ def run_verify_command(workspace_path: str, custom_command: str = "", timeout: i
                     args = ["sh", *args]
         rc, stdout, stderr = _run_cmd(args, root, timeout=timeout)
         combined = (stdout + "\n" + stderr).strip()
+
+        # Fallback automático si pnpm 11 bloquea por ERR_PNPM_IGNORED_BUILDS (esbuild, etc.)
+        if rc != 0 and "ERR_PNPM_IGNORED_BUILDS" in combined and cmd_str.startswith("pnpm "):
+            fallback_cmd = detect_verify_command(workspace_path)
+            if fallback_cmd and fallback_cmd != cmd_str:
+                activity_log.emit(
+                    f"pnpm bloqueado por ERR_PNPM_IGNORED_BUILDS; usando verificador local directo: {fallback_cmd}",
+                    source="git",
+                    level="warn",
+                )
+                return run_verify_command(workspace_path, fallback_cmd, timeout=timeout)
         if len(combined) > 6000:
             combined = combined[-6000:]
         first_err = ""

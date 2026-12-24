@@ -65,6 +65,24 @@ class AutopilotState:
         }
 
 
+def _find_ts_exported_func_file(workspace_path: str, func_name: str) -> Optional[str]:
+    """Busca en el workspace qué archivo .ts/.tsx exporta `function <func_name>` o `const <func_name>`."""
+    ws = Path(workspace_path).expanduser().resolve()
+    ignore_dirs = {".git", "node_modules", "dist", ".venv", "__pycache__", "tests"}
+    pat = re.compile(rf"export\s+(?:async\s+)?(?:function|const)\s+{re.escape(func_name)}\b")
+    for ext in ("*.ts", "*.tsx"):
+        for path in ws.rglob(ext):
+            if any(part in ignore_dirs for part in path.relative_to(ws).parts):
+                continue
+            try:
+                txt = path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if pat.search(txt):
+                return path.relative_to(ws).as_posix()
+    return None
+
+
 def _find_ts_type_file(workspace_path: str, type_name: str) -> Optional[str]:
     """Busca en el workspace qué archivo .ts/.tsx define `interface|type|class <type_name>`."""
     ws = Path(workspace_path).expanduser().resolve()
@@ -153,6 +171,7 @@ def _detect_cross_file_mismatch(
     error_output: str,
     workspace_path: str,
     target_files: list[str],
+    project_spec: str = "",
 ) -> Optional[dict]:
     """
     Detecta desajustes de contrato entre archivos del mismo workspace cuando el archivo origen
@@ -362,9 +381,9 @@ def _detect_cross_file_mismatch(
                 "missing_member": m_rt.group(1).strip(),
             }
 
-    # 10) TypeScript TS2305: Module '"..."' has no exported member 'X'
+    # 10) TypeScript TS2305 / TS2614: Module '"..."' has no exported member 'X'
     m_ts_exp = re.search(
-        r"([a-zA-Z0-9_./-]+\.tsx?)\(\d+,\d+\):\s*error\s+TS2305:\s*Module\s+['\"]([^'\"]+)['\"]\s+has no exported member\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
+        r"([a-zA-Z0-9_./-]+\.tsx?)\(\d+,\d+\):\s*error\s+TS(?:2305|2614):\s*Module\s+['\"]([^'\"]+)['\"]\s+has no exported member\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
         text,
     )
     if m_ts_exp:
@@ -404,6 +423,65 @@ def _detect_cross_file_mismatch(
                 "symbol": type_name,
                 "missing_member": f"propiedad `{prop_name}` en tipo `{type_name}` (TS2339)",
             }
+
+    # 12) TypeScript TS2345: Argument of type 'X' is not assignable to parameter of type 'Y'
+    m_ts_arg = re.search(
+        r"([a-zA-Z0-9_./-]+\.tsx?)\((\d+),\d+\):\s*error\s+TS2345:\s*Argument of type\s+['\"]([^'\"]+)['\"]\s+is not assignable to parameter of type\s+['\"]([^'\"]+)['\"]",
+        text,
+    )
+    if m_ts_arg:
+        consumer_rel, line_no_s, given_t, expected_t = (
+            m_ts_arg.group(1).lstrip("./"),
+            m_ts_arg.group(2),
+            m_ts_arg.group(3),
+            m_ts_arg.group(4),
+        )
+        cons_path = ws / consumer_rel
+        if cons_path.is_file():
+            try:
+                lines = cons_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                line_idx = max(0, int(line_no_s) - 1)
+                src_line = lines[line_idx] if line_idx < len(lines) else ""
+                for fn_call in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", src_line):
+                    src_rel = _find_ts_exported_func_file(workspace_path, fn_call)
+                    if src_rel and src_rel not in targets_norm:
+                        return {
+                            "kind": "ts_arg_type_mismatch",
+                            "source_file": src_rel,
+                            "consumer_file": consumer_rel,
+                            "symbol": fn_call,
+                            "missing_member": f"aceptar parámetro de tipo `{given_t}` (en vez de `{expected_t}`) acorde a shared/types.ts (TS2345)",
+                        }
+            except Exception:
+                pass
+
+    # 13) TypeScript TS2307: Cannot find module './ruta/local' (módulo relativo del workspace que falta crear)
+    m_ts_mod = re.search(
+        r"([a-zA-Z0-9_./-]+\.tsx?)\(\d+,\d+\):\s*error\s+TS2307:\s*Cannot find module\s+['\"](\.[^'\"]+)['\"]",
+        text,
+    )
+    if m_ts_mod:
+        consumer_rel, rel_spec = m_ts_mod.group(1).lstrip("./"), m_ts_mod.group(2).strip()
+        base_dir = (ws / consumer_rel).parent
+        clean_spec = rel_spec.removesuffix(".js").removesuffix(".ts").removesuffix(".tsx")
+        cand = (base_dir / (clean_spec + ".ts")).resolve()
+        try:
+            src_rel = cand.relative_to(ws).as_posix()
+        except ValueError:
+            src_rel = ""
+        if src_rel and src_rel not in targets_norm and not cand.exists():
+            # Anti-alucinación: solo auto-crear un módulo local si fue pedido en la especificación
+            spec_lower = (project_spec or "").lower()
+            stem_hint = clean_spec.lstrip("./").lower()
+            if src_rel.lower() in spec_lower or (len(stem_hint) >= 4 and stem_hint in spec_lower):
+                return {
+                    "kind": "ts_missing_local_module",
+                    "source_file": src_rel,
+                    "consumer_file": consumer_rel,
+                    "symbol": src_rel,
+                    "missing_member": f"crear módulo local faltante `{src_rel}` importado por `{consumer_rel}` (TS2307)",
+                    "allow_create": True,
+                }
 
     return None
 
@@ -520,7 +598,7 @@ def _detect_missing_dependency(error_output: str, workspace_path: str) -> Option
         pkg = m_node.group(1).strip()
         if not pkg.startswith("@/"):
             use_pnpm = (ws / "pnpm-lock.yaml").exists() or (shutil.which("pnpm") and not shutil.which("npm"))
-            node_install = f"pnpm add {pkg}" if use_pnpm else f"npm install {pkg}"
+            node_install = f"pnpm add --ignore-scripts {pkg}" if use_pnpm else f"npm install {pkg}"
             return {
                 "ecosystem": "Node.js",
                 "package": pkg,
@@ -702,6 +780,38 @@ def _find_undefined_python_names(source_code: str) -> list[str]:
 
     _visit(tree, set())
     return undefined
+
+
+def _verify_ts_single_file(workspace_path: str, rel_path: str) -> dict:
+    """Valida que un archivo .ts/.tsx reparado no tenga errores propios en tsc --noEmit."""
+    if not rel_path.endswith((".ts", ".tsx")):
+        return {"ok": True, "output": ""}
+    ws = Path(workspace_path).expanduser().resolve()
+    tsc_bin = ws / "node_modules" / ".bin" / "tsc"
+    if not tsc_bin.exists():
+        return {"ok": True, "output": ""}
+    try:
+        res = subprocess.run(
+            [str(tsc_bin), "--noEmit"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res.returncode == 0:
+            return {"ok": True, "output": ""}
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).splitlines()
+        norm_prefix = rel_path.replace("\\", "/").lstrip("./") + "("
+        own_errors = [ln for ln in combined if ln.strip().startswith(norm_prefix)]
+        if own_errors:
+            return {
+                "ok": False,
+                "command": f"tsc --noEmit ({rel_path})",
+                "output": "\n".join(own_errors[:12]),
+            }
+    except Exception:
+        pass
+    return {"ok": True, "output": ""}
 
 
 def _verify_python_written_files(workspace_path: str, written: list[str]) -> dict:
@@ -1025,7 +1135,7 @@ class AutopilotManager:
         if task.split_depth >= 1 or task.active_model == "gemini":
             return False
 
-        if len(task.target_files or []) >= 3:
+        if len(task.target_files or []) >= 2:
             return self._split_multi_file_task_locally(project, task, st)
 
         _, budget = self.prompt_builder(project, task, "")
@@ -1199,6 +1309,7 @@ class AutopilotManager:
         err_tail: str,
         settings,
         st: AutopilotState,
+        parent_snapshot: Optional[dict] = None,
     ) -> bool:
         """
         Ejecuta una auto-reparación cruzada usando EXCLUSIVAMENTE Ollama local sobre un archivo
@@ -1212,11 +1323,14 @@ class AutopilotManager:
 
         ws = Path(project.workspace_path).expanduser().resolve()
         src_path = ws / source_rel
-        if not src_path.is_file():
+        allow_create = bool(mismatch.get("allow_create"))
+        if not src_path.is_file() and not allow_create:
             return False
 
+        src_line_count = len(src_path.read_text(encoding="utf-8", errors="ignore").splitlines()) if src_path.is_file() else 0
         repair_model = task.active_model if (task.active_model and task.active_model != "gemini") else ""
-        if not repair_model:
+        # Si el archivo a reparar es grande (>80 líneas) y estamos en gpu_ram, preferir el coder local más capaz (ej. 7b)
+        if not repair_model or (project.compute_mode == "gpu_ram" and src_line_count > 80 and "7b" not in repair_model):
             ollama = OllamaClient(settings.ollama_base_url)
             ost = await ollama.get_status()
             models = ost.get("models", [])
@@ -1224,9 +1338,9 @@ class AutopilotManager:
             if coders:
                 coders.sort(key=lambda x: x["size_gb"], reverse=True)
                 repair_model = coders[0]["name"]
-            elif models:
+            elif models and not repair_model:
                 repair_model = models[0]["name"]
-            else:
+            elif not repair_model:
                 repair_model = "qwen2.5-coder:3b"
 
         activity_log.emit(
@@ -1237,9 +1351,13 @@ class AutopilotManager:
         )
         st.last_message = f"Auto-reparando contrato en {source_rel} con {repair_model}..."
 
-        src_content = src_path.read_text(encoding="utf-8", errors="ignore")
+        src_content = (
+            src_path.read_text(encoding="utf-8", errors="ignore")
+            if src_path.is_file()
+            else "// (Este archivo aún no existe en el workspace — créalo completo desde cero respetando los contratos del proyecto)"
+        )
         extra_sections: list[str] = []
-        undef_in_src = _find_undefined_python_names(src_content) if source_rel.endswith(".py") else []
+        undef_in_src = _find_undefined_python_names(src_content) if (source_rel.endswith(".py") and src_path.is_file()) else []
         if undef_in_src:
             extra_sections.append(
                 f"⚠️ TODOS LOS SÍMBOLOS SIN DEFINIR/IMPORTAR EN `{source_rel}` (detectados por AST):\n"
@@ -1335,6 +1453,8 @@ class AutopilotManager:
             rep_snapshot = snapshot_files(project.workspace_path, [source_rel])
             apply_file_proposals(project.workspace_path, target_props)
             py_chk = await asyncio.to_thread(_verify_python_written_files, project.workspace_path, [source_rel])
+            if py_chk.get("ok", True) and source_rel.endswith((".ts", ".tsx")):
+                py_chk = await asyncio.to_thread(_verify_ts_single_file, project.workspace_path, source_rel)
             if not py_chk.get("ok", True):
                 restore_files(project.workspace_path, rep_snapshot)
                 chk_err = (py_chk.get("output") or "").strip()[-800:]
@@ -1356,6 +1476,10 @@ class AutopilotManager:
                 source=rep_provider,
                 level="ok",
             )
+            if parent_snapshot is not None:
+                for k, v in rep_snapshot.items():
+                    if k not in parent_snapshot:
+                        parent_snapshot[k] = v
             return True
 
         return False
@@ -1406,8 +1530,8 @@ class AutopilotManager:
 
         feedback = ""
         last_failure_reason = ""
-        cross_repairs_done = 0
         for attempt_idx, (provider, model_name) in enumerate(ladder, start=1):
+            cross_repairs_done = 0
             if st.stop_requested:
                 task.status = "pending"
                 self.storage.save_project(project)
@@ -1634,6 +1758,7 @@ class AutopilotManager:
                         err_tail,
                         project.workspace_path,
                         task.target_files or [],
+                        project_spec=project.specification or "",
                     )
                     if not mismatch:
                         break
@@ -1645,6 +1770,7 @@ class AutopilotManager:
                         err_tail,
                         settings,
                         st,
+                        parent_snapshot=snapshot,
                     )
                     if not repaired:
                         break
@@ -1676,9 +1802,64 @@ class AutopilotManager:
                 err_tail = (verify_res.get("output") or "")[-1800:]
                 last_failure_reason = f"Falló `{verify_res.get('command')}`:\n{err_tail}"
 
-                # Si falta una dependencia externa, detener de inmediato y notificar al usuario
+                # Si falta una dependencia externa, intentar auto-instalarla de forma segura (sin sudo)
                 dep_info = _detect_missing_dependency(err_tail, project.workspace_path)
                 if dep_info:
+                    raw_cmd = (dep_info.get("install_command") or "").strip()
+                    sub_cmd = raw_cmd.split("&&", 1)[1].strip() if raw_cmd.startswith("cd ") and "&&" in raw_cmd else raw_cmd
+                    safe_prefixes = (
+                        ".venv/bin/pip install ",
+                        "pip install ",
+                        "pip3 install ",
+                        "uv pip install ",
+                        "pnpm add ",
+                        "npm install ",
+                        "go get ",
+                        "cargo add ",
+                    )
+                    auto_installed = False
+                    if (
+                        any(sub_cmd.startswith(p) for p in safe_prefixes)
+                        and not any(bad in sub_cmd for bad in (";", "|", "`", "$(", "&&", "sudo "))
+                    ):
+                        activity_log.emit(
+                            f"📦 Auto-instalando dependencia faltante ({dep_info['ecosystem']}): {sub_cmd}...",
+                            source="system",
+                            level="warn",
+                        )
+                        try:
+                            import shlex as _shlex
+                            proc = await asyncio.to_thread(
+                                subprocess.run,
+                                _shlex.split(sub_cmd),
+                                cwd=project.workspace_path,
+                                capture_output=True,
+                                text=True,
+                                timeout=180,
+                            )
+                            if proc.returncode == 0:
+                                auto_installed = True
+                                activity_log.emit(
+                                    f"✅ Dependencia '{dep_info['package']}' instalada automáticamente. Re-verificando Tarea #{task.order + 1}...",
+                                    source="system",
+                                    level="ok",
+                                )
+                        except Exception as exc:
+                            activity_log.emit(
+                                f"No se pudo auto-instalar '{dep_info['package']}': {exc}",
+                                source="system",
+                                level="warn",
+                            )
+
+                    if auto_installed:
+                        # Re-ejecutar verificación sin perder los cambios de la tarea; si aún falla otro error, sigue el flujo normal
+                        feedback = (
+                            f"La dependencia faltante `{dep_info['package']}` ya fue instalada automáticamente. "
+                            f"Si hubo otros errores en la salida anterior:\n{err_tail}\n"
+                            "Corrige cualquier error restante y entrega los archivos completos."
+                        )
+                        continue
+
                     task.status = "blocked"
                     task.missing_dependency = dep_info
                     task.block_reason = (

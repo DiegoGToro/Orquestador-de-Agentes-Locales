@@ -31,6 +31,7 @@ from app.git_verifier import (
 from app.github_scrum import (
     append_closes_issue_to_commit,
     claim_github_issue,
+    ensure_github_repo_for_project,
     get_gh_cli_status,
     publish_tasks_to_github,
     release_github_issue,
@@ -860,8 +861,12 @@ async def plan_project_with_gemini(project_id: str, req: PlanProjectRequest) -> 
         if not project.project_memory.strip():
             project.project_memory = f"## Arquitectura General\n{plan.architecture_summary}\n\n## Progreso\n"
 
-    if not project.verify_command.strip() and getattr(plan, "recommended_verify_command", "").strip():
-        project.verify_command = plan.recommended_verify_command.strip()
+    if not project.verify_command.strip():
+        local_detected = detect_verify_command(project.workspace_path)
+        if local_detected:
+            project.verify_command = local_detected
+        elif getattr(plan, "recommended_verify_command", "").strip():
+            project.verify_command = plan.recommended_verify_command.strip()
 
     storage.save_project(project)
     activity_log.emit(
@@ -1302,20 +1307,33 @@ async def get_project_git_status(project_id: str) -> dict:
 @app.post("/api/projects/{project_id}/scrum/publish")
 async def publish_project_scrum(project_id: str) -> dict:
     project = _get_project_or_404(project_id)
-    git_st = await asyncio.to_thread(get_git_status, project.workspace_path)
-    if not git_st.get("is_github") or not git_st.get("connected"):
-        raise HTTPException(
-            status_code=400,
-            detail="Este proyecto no está conectado a un repositorio de GitHub (Repo: Ninguno).",
-        )
     if not project.tasks:
         raise HTTPException(
             status_code=400,
             detail="No hay tareas planificadas para publicar en GitHub Scrum.",
         )
 
+    git_st = await asyncio.to_thread(get_git_status, project.workspace_path)
+    repo_slug = git_st.get("repo_name", "")
+    repo_auto_created = False
+    if not git_st.get("is_github") or not git_st.get("connected"):
+        gh_st = await asyncio.to_thread(get_gh_cli_status)
+        if gh_st.get("installed") and gh_st.get("authenticated"):
+            try:
+                created_info = await asyncio.to_thread(ensure_github_repo_for_project, project, visibility="private")
+                repo_slug = created_info["repo_name"]
+                repo_auto_created = bool(created_info.get("created"))
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Este proyecto no está conectado a GitHub y GitHub CLI (gh) no está autenticado.",
+            )
+
     try:
-        summary = await asyncio.to_thread(publish_tasks_to_github, project, git_st["repo_name"])
+        summary = await asyncio.to_thread(publish_tasks_to_github, project, repo_slug)
+        summary["repo_auto_created"] = repo_auto_created
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

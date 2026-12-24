@@ -833,20 +833,22 @@ async function refreshGitStatus() {
     }
 
     const gh = st.gh_cli || {};
-    const canScrum = Boolean(st.is_github && st.connected && gh.installed && gh.authenticated);
+    const ghReady = Boolean(gh.installed && gh.authenticated);
+    const canSync = Boolean(st.is_github && st.connected && ghReady);
+    const canPublish = ghReady;
     if (ghStatusEl) {
-      if (!st.is_github || !st.connected) {
-        ghStatusEl.textContent = "Scrum GitHub inactivo (sin repositorio GitHub).";
-      } else if (!gh.installed) {
+      if (!gh.installed) {
         ghStatusEl.textContent = "⚠ gh CLI no instalado (sudo pacman -S github-cli && gh auth login)";
       } else if (!gh.authenticated) {
         ghStatusEl.textContent = "⚠ gh CLI sin sesión (ejecuta: gh auth login)";
+      } else if (!st.is_github || !st.connected) {
+        ghStatusEl.textContent = `🟢 gh CLI listo (@${gh.account}) — Publicar Scrum creará el repo automáticamente`;
       } else {
         ghStatusEl.textContent = `🟢 gh CLI listo (@${gh.account})`;
       }
     }
-    if (btnPub) btnPub.disabled = !canScrum;
-    if (btnSync) btnSync.disabled = !canScrum;
+    if (btnPub) btnPub.disabled = !canPublish;
+    if (btnSync) btnSync.disabled = !canSync;
 
     // Alerta de compilador / toolchain faltante para validación automática
     const tcAlert = $("toolchain-alert");

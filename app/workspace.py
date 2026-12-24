@@ -353,6 +353,31 @@ def build_workspace_symbol_map(
     code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".cs"}
     lines: list[str] = []
 
+    # Incluir dependencias ya instaladas del proyecto (package.json / requirements.txt) para evitar imports inventados
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        try:
+            import json as _json
+            pkg_data = _json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+            deps = sorted(list((pkg_data.get("dependencies") or {}).keys()))
+            if deps:
+                lines.append(f"- `package.json` (dependencias instaladas): {', '.join(deps[:25])}")
+        except Exception:
+            pass
+    req_txt = root / "requirements.txt"
+    if req_txt.is_file():
+        try:
+            reqs = [
+                re.split(r"[>=<!~\[\s]", ln.strip())[0]
+                for ln in req_txt.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            reqs = [r for r in dict.fromkeys(reqs) if r]
+            if reqs:
+                lines.append(f"- `requirements.txt` (dependencias instaladas): {', '.join(reqs[:25])}")
+        except Exception:
+            pass
+
     candidates: list[tuple[int, str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
@@ -380,27 +405,44 @@ def build_workspace_symbol_map(
             summary = _summarize_python_file_symbols(rel, content)
         elif fpath.suffix.lower() in (".ts", ".tsx", ".js", ".jsx"):
             ts_items: list[str] = []
-            # Interfaces y clases con sus campos principales
+            # Interfaces y clases con sus campos y tipos exactos
             for m_if in re.finditer(
-                r"(?:export\s+)?(?:interface|class)\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\{([^}]{0,800})\}",
+                r"(?:export\s+)?(?:interface|class)\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\{([^}]{0,1000})\}",
                 content,
                 re.DOTALL,
             ):
                 cname = m_if.group(1)
                 body = m_if.group(2)
-                fields = re.findall(r"^\s*(?:readonly\s+|public\s+|private\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\??\s*:", body, re.MULTILINE)
-                fields = list(dict.fromkeys(fields))[:10]
-                detail = f" (campos=[{', '.join(fields)}])" if fields else ""
+                typed_fields: list[str] = []
+                for m_f in re.finditer(
+                    r"^\s*(?:readonly\s+|public\s+|private\s+)?([a-zA-Z_][a-zA-Z0-9_]*\??)\s*:\s*([^;\n{=]{1,36})",
+                    body,
+                    re.MULTILINE,
+                ):
+                    fname = m_f.group(1).strip()
+                    ftype = m_f.group(2).strip().rstrip(",")
+                    typed_fields.append(f"{fname}:{ftype}")
+                typed_fields = list(dict.fromkeys(typed_fields))[:10]
+                detail = f" ({', '.join(typed_fields)})" if typed_fields else ""
                 ts_items.append(f"{cname}{detail}")
-            # Types y funciones exportadas
+            # Funciones exportadas con firma de parámetros
             for m_fn in re.finditer(
-                r"^\s*export\s+(?:async\s+)?(?:function|const|type)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                r"^\s*export\s+(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)\n]{0,80})\)",
                 content,
                 re.MULTILINE,
             ):
                 fn = m_fn.group(1)
-                if not any(it.startswith(fn) for it in ts_items):
-                    ts_items.append(fn)
+                params = re.sub(r"\s+", " ", m_fn.group(2)).strip()
+                ts_items.append(f"{fn}({params})")
+            # Constantes y tipos exportados
+            for m_ct in re.finditer(
+                r"^\s*export\s+(?:const|type|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                content,
+                re.MULTILINE,
+            ):
+                ct = m_ct.group(1)
+                if not any(it.startswith(ct + "(") or it.startswith(ct + " ") or it == ct for it in ts_items):
+                    ts_items.append(ct)
             ts_items = ts_items[:12]
             summary = f"- `{rel}`: " + " | ".join(ts_items) if ts_items else ""
         else:
