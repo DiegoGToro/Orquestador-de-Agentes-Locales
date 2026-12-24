@@ -463,6 +463,111 @@ def build_workspace_symbol_map(
     return "\n".join(lines)
 
 
+def build_relative_import_guide(
+    workspace_path: str,
+    target_files: list[str],
+    context_files: list[str],
+) -> str:
+    """
+    Pre-calcula las rutas de import exactas desde cada target_file hacia los archivos
+    de contexto existentes del workspace (evita errores de conteo `../` en TS/JS y
+    módulos mal escritos en Python/Java para modelos locales 1.5B-7B).
+    """
+    if not target_files:
+        return ""
+    root = Path(workspace_path).expanduser().resolve()
+    if not root.exists():
+        return ""
+
+    primary_target = target_files[0].replace("\\", "/").lstrip("./")
+    t_ext = Path(primary_target).suffix.lower()
+    t_dir = (root / primary_target).parent
+
+    # Recolectar archivos de contexto existentes + módulos clave del proyecto
+    candidates: list[str] = []
+    for f in context_files or []:
+        norm = f.replace("\\", "/").lstrip("./")
+        if norm and norm != primary_target and (root / norm).is_file() and norm not in candidates:
+            candidates.append(norm)
+
+    if t_ext in (".ts", ".tsx", ".js", ".jsx"):
+        for extra in ("shared/types.ts", "backend/src/store.ts", "backend/src/auth.ts", "backend/src/app.ts", "backend/src/config.ts", "frontend/src/api.ts"):
+            if extra != primary_target and (root / extra).is_file() and extra not in candidates:
+                candidates.append(extra)
+        if not candidates:
+            return ""
+        pairs: list[str] = []
+        for c in candidates[:10]:
+            c_ext = Path(c).suffix.lower()
+            if c_ext not in (".ts", ".tsx", ".js", ".jsx"):
+                continue
+            rel = os.path.relpath(root / c, t_dir).replace("\\", "/")
+            rel_no_ext = re.sub(r"\.(?:tsx?|jsx?)$", "", rel)
+            if not rel_no_ext.startswith("."):
+                rel_no_ext = "./" + rel_no_ext
+            pairs.append(f"`{c}` -> `'{rel_no_ext}'`")
+        if pairs:
+            return f"RUTAS DE IMPORT RELATIVAS EXACTAS desde `{primary_target}`: " + " | ".join(pairs)
+
+    elif t_ext == ".py":
+        if not candidates:
+            return ""
+        mods: list[str] = []
+        for c in candidates[:10]:
+            if c.endswith(".py") and not c.startswith("tests/"):
+                mod = c[:-3].replace("/", ".")
+                if mod.endswith(".__init__"):
+                    mod = mod[: -len(".__init__")]
+                mods.append(f"`{c}` -> `from {mod} import ...`")
+        if mods:
+            return f"IMPORTS DE MÓDULOS PYTHON desde `{primary_target}`: " + " | ".join(mods)
+
+    return ""
+
+
+def get_language_strict_rules(workspace_path: str, target_files: list[str]) -> str:
+    """Devuelve una mini-guía compacta (~45-65 tokens) con reglas estrictas del lenguaje objetivo."""
+    root = Path(workspace_path).expanduser().resolve()
+    exts = {Path(f).suffix.lower() for f in (target_files or [])}
+
+    if exts & {".ts", ".tsx"} or (root / "tsconfig.json").exists():
+        return (
+            "REGLAS ESTRICTAS TYPESCRIPT (`strict: true`): "
+            "1) Usa las rutas de import relativas exactas indicadas arriba (no inventes niveles `../`); "
+            "2) `zod` se importa como `import { z } from 'zod'` (nunca `body`/`check`); "
+            "3) En `catch (err)`, usa `err instanceof Error ? err.message : String(err)` (evita TS18046); "
+            "4) Tipa todos los parámetros de callbacks (evita TS7006 implicit any); "
+            "5) Usa solo librerías listadas en `package.json`."
+        )
+    if ".py" in exts:
+        return (
+            "REGLAS ESTRICTAS PYTHON: "
+            "1) Importa explícitamente TODOS los símbolos que uses dentro de funciones (evita NameError); "
+            "2) En Pydantic v2 usa `from pydantic_settings import BaseSettings` y `ConfigDict(from_attributes=True)`; "
+            "3) En SQLAlchemy async usa `lazy='selectin'` en `relationship(...)`; "
+            "4) Usa solo paquetes instalados en `requirements.txt`."
+        )
+    if ".go" in exts or (root / "go.mod").exists():
+        return (
+            "REGLAS ESTRICTAS GO: "
+            "1) No dejes ningún import ni variable local sin usar (`go build` falla); "
+            "2) Verifica todos los errores (`if err != nil`) y respeta exactamente las firmas/tipos exportados."
+        )
+    if ".rs" in exts or (root / "Cargo.toml").exists():
+        return (
+            "REGLAS ESTRICTAS RUST: "
+            "1) Incluye todos los `use` necesarios y `#[derive(Debug, Clone, ...)]` cuando corresponda; "
+            "2) Evita préstamos mutables simultáneos y alinea tipos `Result<T, E>` antes de usar `?`."
+        )
+    if ".java" in exts:
+        return (
+            "REGLAS ESTRICTAS JAVA: "
+            "1) Declara el `package` exacto de la carpeta e importa explícitamente todas las clases/anotaciones; "
+            "2) Respeta `jakarta.*` vs `javax.*` según las dependencias existentes del proyecto."
+        )
+    return ""
+
+
 def read_context_files(
     workspace_path: str,
     rel_paths: list[str],

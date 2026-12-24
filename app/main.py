@@ -60,9 +60,11 @@ from app.ollama_client import (
 from app.storage import Storage
 from app.workspace import (
     apply_file_proposals,
+    build_relative_import_guide,
     build_workspace_symbol_map,
     estimate_tokens,
     extract_file_proposals,
+    get_language_strict_rules,
     read_context_files,
     read_workspace_codebase,
     scan_workspace_tree,
@@ -253,6 +255,11 @@ def _build_task_prompt(project: Project, task: Task, extra_feedback: str = "") -
             "MAPA VIVO DE CONTRATOS REALES DEL WORKSPACE (RESPETA ESTOS NOMBRES EXACTOS DE CLASES, COLUMNAS, CAMPOS Y FUNCIONES — NO INVENTES OTROS):\n"
             f"{symbol_map}"
         )
+
+    import_guide = build_relative_import_guide(project.workspace_path, task.target_files, all_ctx_files)
+    lang_rules = get_language_strict_rules(project.workspace_path, task.target_files)
+    if import_guide or lang_rules:
+        parts.append("\n".join(x for x in (import_guide, lang_rules) if x))
 
     parts.append(
         f"TAREA ACTUAL: {task.title}\n"

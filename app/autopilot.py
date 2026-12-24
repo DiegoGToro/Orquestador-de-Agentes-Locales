@@ -65,6 +65,24 @@ class AutopilotState:
         }
 
 
+def _find_symbol_file_by_ext(workspace_path: str, symbol: str, exts: tuple[str, ...], pattern_tpl: str) -> Optional[str]:
+    """Busca en el workspace un archivo con las extensiones dadas que defina un símbolo/tipo."""
+    ws = Path(workspace_path).expanduser().resolve()
+    ignore_dirs = {".git", "node_modules", "dist", "target", ".venv", "__pycache__", "tests"}
+    pat = re.compile(pattern_tpl.format(sym=re.escape(symbol)))
+    for ext in exts:
+        for path in ws.rglob(ext):
+            if any(part in ignore_dirs for part in path.relative_to(ws).parts):
+                continue
+            try:
+                txt = path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if pat.search(txt):
+                return path.relative_to(ws).as_posix()
+    return None
+
+
 def _find_ts_exported_func_file(workspace_path: str, func_name: str) -> Optional[str]:
     """Busca en el workspace qué archivo .ts/.tsx exporta `function <func_name>` o `const <func_name>`."""
     ws = Path(workspace_path).expanduser().resolve()
@@ -464,7 +482,10 @@ def _detect_cross_file_mismatch(
         consumer_rel, rel_spec = m_ts_mod.group(1).lstrip("./"), m_ts_mod.group(2).strip()
         base_dir = (ws / consumer_rel).parent
         clean_spec = rel_spec.removesuffix(".js").removesuffix(".ts").removesuffix(".tsx")
-        cand = (base_dir / (clean_spec + ".ts")).resolve()
+        base_name = Path(clean_spec).name
+        # Respetar .tsx para componentes React importados desde archivos .tsx
+        preferred_ext = ".tsx" if (consumer_rel.endswith(".tsx") and base_name[:1].isupper()) else ".ts"
+        cand = (base_dir / (clean_spec + preferred_ext)).resolve()
         try:
             src_rel = cand.relative_to(ws).as_posix()
         except ValueError:
@@ -482,6 +503,40 @@ def _detect_cross_file_mismatch(
                     "missing_member": f"crear módulo local faltante `{src_rel}` importado por `{consumer_rel}` (TS2307)",
                     "allow_create": True,
                 }
+
+    # 14) Go: type X has no field or method Y
+    m_go = re.search(
+        r"([a-zA-Z0-9_./-]+\.go):\d+:\d+:\s*[^\n]*undefined\s*\(type\s+\*?([A-Za-z_][A-Za-z0-9_]*)\s+has no field or method\s+([A-Za-z_][A-Za-z0-9_]*)\)",
+        text,
+    )
+    if m_go:
+        consumer_rel, struct_name, member_name = m_go.group(1).lstrip("./"), m_go.group(2), m_go.group(3)
+        src_rel = _find_symbol_file_by_ext(workspace_path, struct_name, ("*.go",), r"\btype\s+{sym}\s+struct\b")
+        if src_rel and src_rel not in targets_norm:
+            return {
+                "kind": "go_missing_member",
+                "source_file": src_rel,
+                "consumer_file": consumer_rel,
+                "symbol": struct_name,
+                "missing_member": f"campo o método `{member_name}` en struct `{struct_name}` (Go)",
+            }
+
+    # 15) Rust: error[E0609] no field / error[E0599] no method on struct
+    m_rs = re.search(
+        r"error\[E(?:0609|0599)\]:\s*no (?:field|method named)\s+`([A-Za-z_][A-Za-z0-9_]*)`\s+(?:on type|found for struct)\s+`(?:&mut\s+|&\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+        text,
+    )
+    if m_rs:
+        member_name, struct_name = m_rs.group(1), m_rs.group(2)
+        src_rel = _find_symbol_file_by_ext(workspace_path, struct_name, ("*.rs",), r"\bstruct\s+{sym}\b")
+        if src_rel and src_rel not in targets_norm:
+            return {
+                "kind": "rust_missing_member",
+                "source_file": src_rel,
+                "consumer_file": "",
+                "symbol": struct_name,
+                "missing_member": f"campo o método `{member_name}` en struct `{struct_name}` (Rust)",
+            }
 
     return None
 
