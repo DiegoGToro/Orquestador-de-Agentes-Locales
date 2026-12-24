@@ -873,7 +873,11 @@ async def plan_project_with_gemini(project_id: str, req: PlanProjectRequest) -> 
         if local_detected:
             project.verify_command = local_detected
         elif getattr(plan, "recommended_verify_command", "").strip():
-            project.verify_command = plan.recommended_verify_command.strip()
+            # Filtrar segmentos bloqueantes (cargo run, uvicorn, npm run dev, etc.) que abrirían ventanas/servidores
+            raw_v = plan.recommended_verify_command.strip()
+            blocking_re = re.compile(r"\b(?:cargo\s+run|uvicorn|npm\s+run\s+dev|pnpm\s+run\s+dev|vite\b(?!\s+build))", re.IGNORECASE)
+            safe_parts = [part.strip() for part in raw_v.split("&&") if part.strip() and not blocking_re.search(part)]
+            project.verify_command = " && ".join(safe_parts) if safe_parts else raw_v
 
     storage.save_project(project)
     activity_log.emit(

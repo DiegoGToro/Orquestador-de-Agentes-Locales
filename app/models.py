@@ -67,7 +67,7 @@ class Project(BaseModel):
     active_gemini_model: str = ""
     gemini_interaction_id: str = ""
     git_commit_mode: GitCommitMode = "manual"
-    git_verifier_provider: GitVerifierProvider = "gemini"
+    git_verifier_provider: GitVerifierProvider = "ollama"
     compute_mode: ComputeMode = "gpu_only"
     verify_command: str = ""
     github_sprint: str = "Sprint 1"

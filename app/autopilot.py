@@ -1718,11 +1718,14 @@ class AutopilotManager:
                 )
                 continue
 
-            # Si la tarea solo crea/edita scaffold o docs (Makefile, README.md, .gitignore) y aún no hay fuentes,
-            # no ejecutar build todavía para evitar falsos errores como "No rule to make target 'ahorcado.s'"
-            scaffold_names = {"makefile", "readme.md", ".gitignore", ".env.example", "license"}
+            # Si la tarea solo crea/edita scaffold o docs (Cargo.toml, Makefile, README.md, etc.) y aún no hay fuentes,
+            # no ejecutar build todavía para evitar falsos errores como "failed to load manifest for workspace member"
+            scaffold_names = {
+                "makefile", "readme.md", "decisions.md", ".gitignore", ".env.example", "license",
+                "cargo.toml", "package.json", "tsconfig.json", "pyproject.toml", "go.mod", "pom.xml",
+            }
             only_scaffold_or_docs = all(
-                (Path(w).name.lower() in scaffold_names or Path(w).suffix.lower() in (".md", ".txt"))
+                (Path(w).name.lower() in scaffold_names or Path(w).suffix.lower() in (".md", ".txt", ".toml"))
                 for w in written
             )
             source_exts = {".java", ".py", ".c", ".cpp", ".h", ".asm", ".s", ".rs", ".go", ".js", ".ts"}
