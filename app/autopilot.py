@@ -713,6 +713,43 @@ def _detect_cross_file_mismatch(
                 "missing_member": f"agregar `#[derive(..., {trait_name})]` (y `Serialize, Deserialize` si aplica) en `{type_name}` y sus tipos hijos en `{src_rel}`",
             }
 
+    # 22) Rust genérico: cualquier error de compilación cuya ubicación `--> ruta.rs:linea:col`
+    # apunta a otro archivo `.rs` del workspace fuera de `target_files` (ej. un módulo hermano recién importado con `mod visuals;`).
+    for m_rs_err in re.finditer(
+        r"error(?:\[E\d+\])?:\s*([^\n]+)\n\s*-->\s*([^\s:]+\.rs):\d+:\d+",
+        text,
+    ):
+        err_msg, rel_rs = m_rs_err.group(1).strip(), m_rs_err.group(2).replace("\\", "/").lstrip("./")
+        if (ws / rel_rs).is_file() and rel_rs not in targets_norm:
+            return {
+                "kind": "rust_sibling_compile_error",
+                "source_file": rel_rs,
+                "consumer_file": next(iter(targets_norm), ""),
+                "symbol": rel_rs,
+                "missing_member": f"corregir error de compilación Rust en `{rel_rs}`: {err_msg}",
+            }
+    if "error: could not compile" in text or "error[E" in text:
+        # Solo usar fallback de puntero si NO apunta a un warning (`warning: ... --> archivo.rs`)
+        # ni ya hay un error explícito dentro de `targets_norm`.
+        has_error_in_target = any(
+            re.search(rf"error(?:\[E\d+\])?:[^\n]*\n\s*-->\s*{re.escape(t)}:\d+:\d+", text)
+            for t in targets_norm
+        )
+        if not has_error_in_target:
+            for m_rs_ptr in re.finditer(r"-->\s*([^\s:]+\.rs):\d+:\d+", text):
+                prefix = text[max(0, m_rs_ptr.start() - 180):m_rs_ptr.start()]
+                if "warning:" in prefix and "error" not in prefix.split("warning:")[-1]:
+                    continue
+                rel_rs = m_rs_ptr.group(1).replace("\\", "/").lstrip("./")
+                if (ws / rel_rs).is_file() and rel_rs not in targets_norm:
+                    return {
+                        "kind": "rust_sibling_compile_error",
+                        "source_file": rel_rs,
+                        "consumer_file": next(iter(targets_norm), ""),
+                        "symbol": rel_rs,
+                        "missing_member": f"corregir errores de compilación Rust reportados en `{rel_rs}`",
+                    }
+
     return None
 
 
@@ -1834,6 +1871,7 @@ class AutopilotManager:
                 "cargo_workspace_members",
                 "cargo_dependency_error",
                 "data_schema_mismatch",
+                "rust_sibling_compile_error",
             )
             if parent_snapshot is not None and not preserve_across_retries:
                 for k, v in rep_snapshot.items():
