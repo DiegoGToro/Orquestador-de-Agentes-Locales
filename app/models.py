@@ -69,6 +69,7 @@ class Project(BaseModel):
     git_commit_mode: GitCommitMode = "manual"
     git_verifier_provider: GitVerifierProvider = "ollama"
     compute_mode: ComputeMode = "gpu_only"
+    graphical_mode: bool = False
     verify_command: str = ""
     github_sprint: str = "Sprint 1"
     tasks: list[Task] = Field(default_factory=list)

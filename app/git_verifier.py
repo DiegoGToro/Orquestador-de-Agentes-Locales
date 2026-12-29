@@ -252,6 +252,42 @@ def detect_verify_command(workspace_path: str) -> str:
     return info.get("command", "") if info.get("ready") else ""
 
 
+def _compact_cargo_errors(combined: str) -> str:
+    """
+    Elimina ruido de compilación de Cargo (`-L dependency=...` gigantes y bloques `warning:`)
+    cuando existen errores reales (`error[E...]`, `error:`, `panicked at`), para que el LLM
+    reciba el 100% del error real sin recortes por `[-1800:]`.
+    """
+    lines = [
+        ln for ln in combined.splitlines()
+        if not ("-L dependency=" in ln and len(ln) > 250)
+    ]
+    has_real_error = any(
+        ln.lstrip().startswith(("error[", "error:")) or "panicked at" in ln or "FAILED" in ln
+        for ln in lines
+    )
+    if not has_real_error:
+        return "\n".join(lines).strip()
+
+    filtered: list[str] = []
+    skipping_warning = False
+    for ln in lines:
+        s = ln.lstrip()
+        if s.startswith("warning:"):
+            skipping_warning = True
+            continue
+        if skipping_warning:
+            if (
+                s.startswith(("error[", "error:", "Compiling ", "Checking ", "Finished ", "Running ", "failures:", "thread '", "test "))
+                or "panicked at" in ln
+            ):
+                skipping_warning = False
+            else:
+                continue
+        filtered.append(ln)
+    return "\n".join(filtered).strip() or "\n".join(lines).strip()
+
+
 def run_verify_command(workspace_path: str, custom_command: str = "", timeout: int = 120) -> dict:
     root = Path(workspace_path).expanduser().resolve()
     cmd_str = (custom_command or "").strip() or detect_verify_command(workspace_path)
@@ -315,13 +351,9 @@ def run_verify_command(workspace_path: str, custom_command: str = "", timeout: i
                     level="warn",
                 )
                 return run_verify_command(workspace_path, fallback_cmd, timeout=timeout)
-        # Limpiar líneas gigantes de invocación de rustc (`-L dependency=...`) que ocultan el error real
-        if rc != 0 and "cargo " in cmd_str and "-L dependency=" in combined:
-            cleaned_lines = [
-                ln for ln in combined.splitlines()
-                if not ("-L dependency=" in ln and len(ln) > 250)
-            ]
-            combined = "\n".join(cleaned_lines).strip()
+        # Limpiar ruido de Cargo (`-L dependency=...` y bloques `warning:` cuando existen errores reales)
+        if rc != 0 and "cargo " in cmd_str:
+            combined = _compact_cargo_errors(combined)
         if len(combined) > 6000:
             combined = combined[-6000:]
         first_err = ""

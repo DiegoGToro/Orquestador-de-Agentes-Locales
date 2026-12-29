@@ -1945,6 +1945,7 @@ class AutopilotManager:
 
         feedback = ""
         last_failure_reason = ""
+        preserved_repaired_files: list[str] = []
         for attempt_idx, (provider, model_name) in enumerate(ladder, start=1):
             cross_repairs_done = 0
             if st.stop_requested:
@@ -2197,7 +2198,7 @@ class AutopilotManager:
                             seen_crates.add(crate_dir)
                             member_toml = f"{crate_dir}/Cargo.toml"
                             if not (ws_root / member_toml).is_file():
-                                await self._attempt_cross_file_repair(
+                                created_mf = await self._attempt_cross_file_repair(
                                     project,
                                     task,
                                     {
@@ -2213,13 +2214,18 @@ class AutopilotManager:
                                     st,
                                     parent_snapshot=snapshot,
                                 )
+                                if created_mf:
+                                    if member_toml not in written:
+                                        written.append(member_toml)
+                                    if member_toml not in preserved_repaired_files:
+                                        preserved_repaired_files.append(member_toml)
                             if (ws_root / member_toml).is_file():
                                 try:
                                     root_txt = root_cargo.read_text(encoding="utf-8", errors="ignore")
                                 except Exception:
                                     root_txt = ""
                                 if f'"{crate_dir}"' not in root_txt and f"'{crate_dir}'" not in root_txt:
-                                    await self._attempt_cross_file_repair(
+                                    updated_root = await self._attempt_cross_file_repair(
                                         project,
                                         task,
                                         {
@@ -2234,6 +2240,11 @@ class AutopilotManager:
                                         st,
                                         parent_snapshot=snapshot,
                                     )
+                                    if updated_root:
+                                        if "Cargo.toml" not in written:
+                                            written.append("Cargo.toml")
+                                        if "Cargo.toml" not in preserved_repaired_files:
+                                            preserved_repaired_files.append("Cargo.toml")
                     verify_res = await asyncio.to_thread(
                         run_verify_command,
                         project.workspace_path,
@@ -2272,6 +2283,8 @@ class AutopilotManager:
                         break
                     if mismatch["source_file"] not in written:
                         written.append(mismatch["source_file"])
+                    if mismatch["source_file"] not in preserved_repaired_files:
+                        preserved_repaired_files.append(mismatch["source_file"])
                     py_check2 = await asyncio.to_thread(
                         _verify_python_written_files,
                         project.workspace_path,
@@ -2443,13 +2456,14 @@ class AutopilotManager:
                         project.gemini_model = ai_res["used_model"]
                         self.storage.save_project(project)
 
+                    commit_paths = list(dict.fromkeys([*written, *preserved_repaired_files]))
                     commit_msg = ai_res.get("commit_message") or f"feat: {task.title}"
                     commit_msg = append_closes_issue_to_commit(commit_msg, task.github_issue_number)
                     c_res = await asyncio.to_thread(
                         execute_git_commit,
                         project.workspace_path,
                         commit_msg,
-                        written,
+                        commit_paths,
                     )
                     if c_res.get("ok"):
                         activity_log.emit(

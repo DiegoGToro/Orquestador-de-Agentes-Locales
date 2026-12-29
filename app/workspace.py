@@ -393,7 +393,7 @@ def build_workspace_symbol_map(
             rel = fpath.relative_to(root).as_posix()
             if rel in excluded or rel.startswith("tests/"):
                 continue
-            prio = 0 if any(k in rel.lower() for k in ("models", "schemas", "config", "database", "auth")) else 1
+            prio = 0 if any(k in rel.lower() for k in ("models", "schemas", "config", "database", "auth", "core")) else 1
             candidates.append((prio, rel, fpath))
 
     candidates.sort(key=lambda x: (x[0], x[1]))
@@ -447,6 +447,54 @@ def build_workspace_symbol_map(
                     ts_items.append(ct)
             ts_items = ts_items[:12]
             summary = f"- `{rel}`: " + " | ".join(ts_items) if ts_items else ""
+        elif fpath.suffix.lower() == ".rs":
+            rs_items: list[str] = []
+            # pub struct Name { pub field: Type, ... }
+            for m_st in re.finditer(
+                r"^\s*pub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\{([^}]{0,500})\})?",
+                content,
+                re.MULTILINE,
+            ):
+                sname = m_st.group(1)
+                body = m_st.group(2) or ""
+                fields = [
+                    f"{mf.group(1)}:{mf.group(2).strip().rstrip(',')}"
+                    for mf in re.finditer(r"pub\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^,\n]+)", body)
+                ][:8]
+                detail = f" ({', '.join(fields)})" if fields else ""
+                rs_items.append(f"struct {sname}{detail}")
+            # pub enum Name { Variant1, Variant2, ... }
+            for m_en in re.finditer(
+                r"^\s*pub\s+enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]{0,400})\}",
+                content,
+                re.MULTILINE,
+            ):
+                ename, body = m_en.group(1), m_en.group(2)
+                variants = [
+                    mv.group(1)
+                    for mv in re.finditer(r"(?m)^\s*(?:#\[[^\]]+\]\s*)*([A-Z][A-Za-z0-9_]*)", body)
+                ][:10]
+                detail = f" ({'|'.join(variants)})" if variants else ""
+                rs_items.append(f"enum {ename}{detail}")
+            # pub fn name(...)
+            for m_fn in re.finditer(
+                r"^\s*pub\s+(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)\n]{0,70})\)",
+                content,
+                re.MULTILINE,
+            ):
+                fn_name = m_fn.group(1)
+                params = re.sub(r"\s+", " ", m_fn.group(2)).strip()
+                rs_items.append(f"fn {fn_name}({params})")
+            rs_items = rs_items[:14]
+            summary = f"- `{rel}`: " + " | ".join(rs_items) if rs_items else ""
+        elif fpath.suffix.lower() == ".go":
+            go_items: list[str] = []
+            for m_gt in re.finditer(r"^\s*type\s+([A-Z][A-Za-z0-9_]*)\s+(struct|interface)\b", content, re.MULTILINE):
+                go_items.append(f"{m_gt.group(2)} {m_gt.group(1)}")
+            for m_gf in re.finditer(r"^\s*func\s+(?:\([^)]+\)\s+)?([A-Z][A-Za-z0-9_]*)\s*\(([^)\n]{0,60})\)", content, re.MULTILINE):
+                go_items.append(f"func {m_gf.group(1)}({re.sub(r'\s+', ' ', m_gf.group(2)).strip()})")
+            go_items = list(dict.fromkeys(go_items))[:14]
+            summary = f"- `{rel}`: " + " | ".join(go_items) if go_items else ""
         else:
             decls = re.findall(
                 r"^\s*(?:export\s+|public\s+|pub\s+)?(?:class|interface|struct|type|func|fn|function)\s+([A-Za-z_][A-Za-z0-9_]*)",
@@ -556,12 +604,28 @@ def get_language_strict_rules(workspace_path: str, target_files: list[str]) -> s
             "2) Verifica todos los errores (`if err != nil`) y respeta exactamente las firmas/tipos exportados."
         )
     if ".rs" in exts or ".ron" in exts or (root / "Cargo.toml").exists():
+        cargo_txt = ""
+        if (root / "Cargo.toml").is_file():
+            try:
+                cargo_txt = (root / "Cargo.toml").read_text(encoding="utf-8", errors="ignore").lower()
+            except Exception:
+                cargo_txt = ""
+        bevy_hint = ""
+        if "bevy" in cargo_txt:
+            bevy_hint = (
+                " 5) CHEATSHEET BEVY 0.15 (OBLIGATORIO): usa `Button`+`Node` (NUNCA `ButtonBundle`/`Style`), "
+                "`Text::new(...)` (NUNCA `TextBundle`), `Mesh3d`+`MeshMaterial3d` (NUNCA `PbrBundle`), "
+                "`Camera3d::default()` (NUNCA `Camera3dBundle`), `iter_combinations_mut()` con `while let Some([a, b]) = iter.fetch_next()` (NO `for`), "
+                "`StandardMaterial.base_color_texture` (NO `texture`), `Condition::or(...)` (NO `.or_else`), "
+                "y en tests headless `MinimalPlugins` + `bevy::state::app::StatesPlugin` + `NextState<AppState>`."
+            )
         return (
-            "REGLAS ESTRICTAS RUST/RON (Bevy 0.15): "
+            "REGLAS ESTRICTAS RUST/RON: "
             "1) Incluye todos los `use` necesarios y `#[derive(Debug, Clone, ...)]` cuando corresponda; "
             "2) Evita préstamos mutables simultáneos y alinea tipos `Result<T, E>` antes de usar `?`; "
-            "3) Bevy 0.15: `StandardMaterial` usa `base_color_texture` (NO `texture`), `Condition::or(...)` (NO `.or_else`), `Image.texture_descriptor.size.width/height`, y en tests headless añade `MinimalPlugins` + `bevy::state::app::StatesPlugin` y cambia `NextState<AppState>` a `Playing` + `app.update()`; "
+            "3) Reutiliza EXACTAMENTE las variantes de `enum` y campos de `struct` listados en el Mapa de Contratos; "
             "4) En RON 0.8 (`ron::from_str`): `Vec<T>` usa `[...]`, arrays fijos `[f32; N]` y tuplas usan `(...)` (NO `[...]`), y structs usan `(campo: valor, ...)`."
+            + bevy_hint
         )
     if ".java" in exts:
         return (

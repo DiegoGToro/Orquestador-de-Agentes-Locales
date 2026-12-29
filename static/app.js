@@ -210,6 +210,9 @@ function renderActiveProject() {
   if ($("proj-compute-mode")) {
     $("proj-compute-mode").value = proj.compute_mode || "gpu_only";
   }
+  if ($("proj-graphical-mode")) {
+    $("proj-graphical-mode").checked = Boolean(proj.graphical_mode);
+  }
   $("proj-verify-cmd").value = proj.verify_command || "";
   if ($("proj-github-sprint")) {
     $("proj-github-sprint").value = proj.github_sprint || "Sprint 1";
@@ -513,6 +516,7 @@ async function saveCurrentProject(silent = false) {
       git_commit_mode: $("proj-git-mode").value,
       git_verifier_provider: $("proj-git-verifier") ? $("proj-git-verifier").value : "gemini",
       compute_mode: $("proj-compute-mode") ? $("proj-compute-mode").value : "gpu_only",
+      graphical_mode: $("proj-graphical-mode") ? $("proj-graphical-mode").checked : false,
       verify_command: $("proj-verify-cmd").value,
       github_sprint: $("proj-github-sprint") ? $("proj-github-sprint").value : "Sprint 1",
     }),
@@ -558,12 +562,14 @@ async function planWithGemini() {
   try {
     await saveCurrentProject(true);
     const includeCode = $("proj-include-code")?.checked ?? true;
+    const graphicalMode = $("proj-graphical-mode")?.checked ?? false;
     const updated = await api(`/api/projects/${proj.id}/plan`, {
       method: "POST",
       body: JSON.stringify({
         gemini_model: $("proj-gemini-model").value,
         replace_existing: true,
         include_existing_code: includeCode,
+        graphical_mode: graphicalMode,
       }),
     });
     const idx = state.projects.findIndex((p) => p.id === proj.id);
@@ -1203,6 +1209,9 @@ function bindEvents() {
   $("proj-git-mode").onchange = () => saveCurrentProject(true);
   if ($("proj-git-verifier")) {
     $("proj-git-verifier").onchange = () => saveCurrentProject(true);
+  }
+  if ($("proj-graphical-mode")) {
+    $("proj-graphical-mode").onchange = () => saveCurrentProject(true);
   }
   if ($("proj-compute-mode")) {
     $("proj-compute-mode").onchange = async () => {

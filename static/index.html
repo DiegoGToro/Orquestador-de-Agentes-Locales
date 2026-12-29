@@ -95,6 +95,10 @@
             <input id="proj-include-code" type="checkbox" checked />
             <span>Auditar código existente del directorio</span>
           </label>
+          <label class="checkbox-row" title="Inyecta requisitos gráficos (modelos compuestos, texturas procedurales, iluminación/HDR, colisiones, menús/controles y smoke-test visual)">
+            <input id="proj-graphical-mode" type="checkbox" />
+            <span>🎮 Modo Videojuego / App Gráfica (escena, UX y smoke-test)</span>
+          </label>
           <select id="proj-gemini-model" class="select-sm"></select>
           <button id="btn-plan-gemini" class="btn btn-accent">
             ✨ Planificar con Gemini
@@ -551,6 +555,6 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=20261223c"></script>
+  <script src="/static/app.js?v=20261229a"></script>
 </body>
 </html>

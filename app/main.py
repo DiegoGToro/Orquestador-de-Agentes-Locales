@@ -111,6 +111,7 @@ class ProjectUpdateRequest(BaseModel):
     git_commit_mode: Optional[GitCommitMode] = None
     git_verifier_provider: Optional[GitVerifierProvider] = None
     compute_mode: Optional[ComputeMode] = None
+    graphical_mode: Optional[bool] = None
     verify_command: Optional[str] = None
     github_sprint: Optional[str] = None
 
@@ -129,6 +130,7 @@ class PlanProjectRequest(BaseModel):
     gemini_model: Optional[str] = None
     replace_existing: bool = True
     include_existing_code: bool = True
+    graphical_mode: Optional[bool] = None
 
 
 class TaskCreateRequest(BaseModel):
@@ -470,6 +472,8 @@ async def update_project(project_id: str, req: ProjectUpdateRequest) -> dict:
         project.git_verifier_provider = req.git_verifier_provider
     if req.compute_mode is not None:
         project.compute_mode = req.compute_mode
+    if req.graphical_mode is not None:
+        project.graphical_mode = bool(req.graphical_mode)
     if req.verify_command is not None:
         project.verify_command = req.verify_command.strip()
     if req.github_sprint is not None:
@@ -817,6 +821,8 @@ async def plan_project_with_gemini(project_id: str, req: PlanProjectRequest) -> 
             ollama_status.get("models", []),
             project.compute_mode,
         )
+        use_graphical_mode = project.graphical_mode if req.graphical_mode is None else bool(req.graphical_mode)
+        project.graphical_mode = use_graphical_mode
         plan, used_model, interaction_id, fallback_events = await asyncio.to_thread(
             planner.plan_project,
             project.name,
@@ -830,6 +836,7 @@ async def plan_project_with_gemini(project_id: str, req: PlanProjectRequest) -> 
             project.compute_mode,
             gpu_vram_mb,
             ram_gb,
+            use_graphical_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

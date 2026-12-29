@@ -358,6 +358,7 @@ class GeminiPlanner:
         compute_mode: str = "gpu_only",
         gpu_vram_mb: int | None = None,
         ram_gb: float | None = None,
+        graphical_mode: bool = False,
     ) -> tuple[ProjectPlanSchema, str, str, list[str]]:
         # Ordenar modelos locales de mayor a menor capacidad para visibilidad clara de Gemini
         ordered_models = sorted(
@@ -449,11 +450,25 @@ class GeminiPlanner:
         if existing_codebase.strip():
             codebase_section = f"\n\nCÓDIGO FUENTE EXISTENTE EN EL WORKSPACE:\n{existing_codebase}\n"
 
+        graphical_preset = ""
+        if graphical_mode:
+            graphical_preset = (
+                "\n\nPERFIL ACTIVO: 🎮 MODO VIDEOJUEGO / APP GRÁFICA (CALIDAD VISUAL Y UX OBLIGATORIA):\n"
+                "- Geometría/Arte: Prohibido representar entidades principales con una sola primitiva plana (un solo cubo/círculo). "
+                "Exige modelos compuestos (rig jerárquico de 4–6+ piezas con animación básica) o sprites/widgets estilizados con texturas procedurales.\n"
+                "- Materiales/Iluminación/Post-proceso: En 3D incluye cámara con HDR, Bloom, Tonemapping, sombras suaves, luz principal + Rim Light, niebla atmosférica (DistanceFog) y sombra de contacto AO. "
+                "En 2D/GUI incluye layout responsivo limpio, paleta coherente, partículas/feedback visual y manejo de estados vacíos/error.\n"
+                "- Escenario y Colisiones (si es juego): Nivel/pista cerrada con límites físicos sin huecos, colisiones completas (entorno, entidad-entidad, proyectiles) y spawns garantizados en zona libre.\n"
+                "- UX Completa: Menú Principal, HUD compacto con telemetría real (nunca '--'), Menú de Pausa con ESC y panel interactivo para remapear controles (`KeyBindings`) con botón Restaurar Defecto (o navegación/configuración completa si es app de escritorio/GUI).\n"
+                "- Smoke-Test Obligatorio: El test de integración debe verificar Cámara + entidades/vistas principales, transicionar al estado activo (`Playing` / pantalla principal) y ejecutar múltiples ticks/eventos sin panics."
+            )
+
         prompt = (
             f"PROYECTO: {project_name}\n\n"
             f"MODELOS LOCALES INSTALADOS EN OLLAMA:\n{models_desc}\n\n"
             f"ARCHIVOS ACTUALES EN EL WORKSPACE:\n{workspace_tree}\n\n"
             f"ESPECIFICACIÓN / OBJETIVO DEL PROYECTO:\n{specification}"
+            f"{graphical_preset}"
             f"{codebase_section}\n\n"
             "Genera el plan estructurado de micro-tareas ordenadas de principio a fin."
         )
