@@ -438,7 +438,10 @@ class GeminiPlanner:
             f"   - Modelo coder rápido (`{fast_coder}`): úsalo SOLO para cambios muy simples (config básica, dependencias, constantes, CSS sencillo, DTOs triviales).\n"
             f"   - Modelo de documentación (`{best_doc}`): úsalo para README.md y documentación extensa.\n"
             "   - Usa `'gemini'` ÚNICAMENTE si la tarea es imposible para los modelos locales instalados.\n"
-            f"8. Usa `num_ctx` de {default_ctx} para tareas principales (o 4096 en tareas pequeñas) y responde siempre en español."
+            f"8. Usa `num_ctx` de {default_ctx} para tareas principales (o 4096 en tareas pequeñas) y responde siempre en español.\n"
+            "9. REGLA OBLIGATORIA PARA VIDEOJUEGOS / APPS GRÁFICAS 2D/3D (Bevy, Three.js, Pygame, Godot, Canvas, SDL, etc.):\n"
+            "   - Incluye SIEMPRE una subtarea dedicada exclusivamente a la **Escena Visual Jugable**: spawnear la cámara (`Camera3d`/`Camera2d`), iluminación/fondo, mallas 3D o sprites visibles para el entorno, jugador, enemigos y proyectiles, el sistema de captura real de teclado/ratón hacia el input del jugador, y el *spawn* inicial de entidades al entrar al estado jugable (`Playing`).\n"
+            "   - Exige en su criterio de aceptación un *smoke-test* de escena que verifique que el mundo contiene al menos una cámara activa y la entidad del jugador tras inicializar, para evitar ventanas vacías/grises aunque los tests de lógica pasen."
             f"{audit_rules}"
         )
 
