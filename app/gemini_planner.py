@@ -439,9 +439,9 @@ class GeminiPlanner:
             f"   - Modelo de documentación (`{best_doc}`): úsalo para README.md y documentación extensa.\n"
             "   - Usa `'gemini'` ÚNICAMENTE si la tarea es imposible para los modelos locales instalados.\n"
             f"8. Usa `num_ctx` de {default_ctx} para tareas principales (o 4096 en tareas pequeñas) y responde siempre en español.\n"
-            "9. REGLA OBLIGATORIA PARA VIDEOJUEGOS / APPS GRÁFICAS 2D/3D (Bevy, Three.js, Pygame, Godot, Canvas, SDL, etc.):\n"
-            "   - Incluye SIEMPRE una subtarea dedicada exclusivamente a la **Escena Visual Jugable**: spawnear la cámara (`Camera3d`/`Camera2d`), iluminación/fondo, mallas 3D o sprites visibles para el entorno, jugador, enemigos y proyectiles, el sistema de captura real de teclado/ratón hacia el input del jugador, y el *spawn* inicial de entidades al entrar al estado jugable (`Playing`).\n"
-            "   - Exige en su criterio de aceptación un *smoke-test* de escena que verifique que el mundo contiene al menos una cámara activa y la entidad del jugador tras inicializar, para evitar ventanas vacías/grises aunque los tests de lógica pasen."
+            "9. REGLA OBLIGATORIA PARA VIDEOJUEGOS, APPS DE ESCRITORIO Y APPS GRÁFICAS/GUI:\n"
+            "   - Si es un **videojuego 2D/3D** (Bevy, Three.js, Pygame, Godot, Canvas, SDL, etc.): incluye SIEMPRE una subtarea dedicada a la **Escena Visual Jugable** (spawnear cámara `Camera3d`/`Camera2d`, iluminación/fondo, mallas 3D o sprites visibles para entorno/jugador/enemigos/proyectiles, captura real de teclado/ratón y *spawn* inicial al entrar a `Playing`), con un *smoke-test* que verifique cámara activa y entidad jugador en el mundo.\n"
+            "   - Si es una **aplicación de escritorio o gráfica/GUI** (PyQt/PySide, Tkinter, GTK, Tauri, Electron, egui/iced/Slint, JavaFX/Swing, Flutter, Web UI): incluye SIEMPRE una subtarea dedicada a la **Sesión Gráfica e Interacción Real** (ventana principal visible, montaje de vistas/widgets/layouts, conexión real de botones/menús/formularios/eventos con los servicios y manejo de estados vacíos/error) y **pruebas gráficas/UI automatizadas** (ej. instanciación de ventana/widgets en modo `offscreen`/headless como `QT_QPA_PLATFORM=offscreen` o `pytest-qt`, renderizado de árbol de componentes con Testing Library/Playwright, y verificación de eventos/navegación) para garantizar que la interfaz nunca abra en blanco ni desconectada."
             f"{audit_rules}"
         )
 
