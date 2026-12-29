@@ -1360,15 +1360,17 @@ class AutopilotManager:
             return ladder
 
         ladder.append(("ollama", primary))
-        if upgrade_local_model and upgrade_local_model != primary:
-            ladder.append(("ollama", upgrade_local_model))
-        elif "1.5b" in primary:
-            ladder.append(("ollama", "qwen2.5-coder:3b"))
-        else:
-            ladder.append(("ollama", primary))
+        second_local = (
+            upgrade_local_model
+            if (upgrade_local_model and upgrade_local_model != primary)
+            else ("qwen2.5-coder:3b" if "1.5b" in primary else primary)
+        )
+        # Dar 2 reintentos locales adicionales (3 intentos en Ollama en total) para maximizar resolución 100% local
+        # antes de recurrir a Gemini solo como último recurso.
+        ladder.append(("ollama", second_local))
+        ladder.append(("ollama", second_local))
 
         if escalate_on_fail and has_gemini_key:
-            ladder.append(("gemini", "gemini"))
             ladder.append(("gemini", "gemini"))
             ladder.append(("gemini", "gemini"))
 

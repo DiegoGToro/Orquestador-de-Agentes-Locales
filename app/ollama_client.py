@@ -536,7 +536,7 @@ class OllamaClient:
                 "num_ctx": num_ctx,
                 "num_predict": safe_predict,
                 "temperature": temperature,
-                "repeat_penalty": 1.12,
+                "repeat_penalty": 1.07,
                 "repeat_last_n": 128,
             },
         }
@@ -563,11 +563,23 @@ class OllamaClient:
                     msg = chunk.get("message", {})
                     content = msg.get("content", "")
                     if content:
-                        recent_tail = (recent_tail + content)[-1200:]
-                        # Detectar bucles repetitivos (ej. mismo bloque de 60+ chars repetido 4 veces seguidas)
-                        if len(recent_tail) >= 320:
-                            seg = recent_tail[-80:]
-                            if seg.strip() and recent_tail.count(seg) >= 4:
+                        recent_tail = (recent_tail + content)[-2400:]
+                        # Detectar SOLO bucles reales (evitando falsos positivos en código legítimo con bloques repetitivos como UI/ruedas):
+                        # 1) Mismo fragmento (>=40 chars) repetido 5 veces seguidas sin variación, o
+                        # 2) Bloque grande (>=120 chars) repetido >=6 veces en los últimos 2400 chars.
+                        if len(recent_tail) >= 400:
+                            is_stuck_loop = False
+                            for pat_len in (40, 60, 90, 120):
+                                if len(recent_tail) >= pat_len * 5:
+                                    pat = recent_tail[-pat_len:]
+                                    if pat.strip() and recent_tail.endswith(pat * 5):
+                                        is_stuck_loop = True
+                                        break
+                            if not is_stuck_loop and len(recent_tail) >= 900:
+                                big_seg = recent_tail[-120:]
+                                if big_seg.strip() and recent_tail.count(big_seg) >= 6:
+                                    is_stuck_loop = True
+                            if is_stuck_loop:
                                 raise RuntimeError(
                                     f"Bucle repetitivo detectado en Ollama '{model}'; abortado para proteger la GPU."
                                 )

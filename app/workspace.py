@@ -557,11 +557,11 @@ def get_language_strict_rules(workspace_path: str, target_files: list[str]) -> s
         )
     if ".rs" in exts or ".ron" in exts or (root / "Cargo.toml").exists():
         return (
-            "REGLAS ESTRICTAS RUST/RON: "
+            "REGLAS ESTRICTAS RUST/RON (Bevy 0.15): "
             "1) Incluye todos los `use` necesarios y `#[derive(Debug, Clone, ...)]` cuando corresponda; "
             "2) Evita préstamos mutables simultáneos y alinea tipos `Result<T, E>` antes de usar `?`; "
-            "3) En tests headless con Bevy (`App::new()`), añade `MinimalPlugins` + `bevy::state::app::StatesPlugin` si usas `init_state::<...>()`, y si un sistema usa `in_state(AppState::Playing)` cambia `NextState<AppState>` a `Playing` + `app.update()` antes de asertar; "
-            "4) En RON 0.8 (`ron::from_str`): `Vec<T>` usa `[...]`, los arrays fijos `[f32; N]` y tuplas usan `(...)` (NO `[...]`), y los structs usan `(campo: valor, ...)`."
+            "3) Bevy 0.15: `StandardMaterial` usa `base_color_texture` (NO `texture`), `Condition::or(...)` (NO `.or_else`), `Image.texture_descriptor.size.width/height`, y en tests headless añade `MinimalPlugins` + `bevy::state::app::StatesPlugin` y cambia `NextState<AppState>` a `Playing` + `app.update()`; "
+            "4) En RON 0.8 (`ron::from_str`): `Vec<T>` usa `[...]`, arrays fijos `[f32; N]` y tuplas usan `(...)` (NO `[...]`), y structs usan `(campo: valor, ...)`."
         )
     if ".java" in exts:
         return (
