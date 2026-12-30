@@ -2037,14 +2037,20 @@ class AutopilotManager:
             self.storage.save_project(project)
 
             if not real_proposals:
-                # Si el modelo entregó bloques válidos para `target_files` que YA existen en disco con contenido idéntico
-                # (ej. tras una interrupción previa o cuando el error real está en otro archivo como Cargo.toml),
-                # permitir continuar hacia verificación y auto-reparación cruzada en lugar de descartar el intento.
+                # Solo permitir continuar sin diff si el archivo ya tiene cambios locales pendientes en Git
+                # (ej. tras una interrupción previa). Si el archivo está limpio en Git, el modelo NO aplicó la tarea.
                 ws_chk = Path(project.workspace_path).expanduser().resolve()
                 target_set_chk = {t.strip().lstrip("./") for t in (task.target_files or []) if t.strip()}
+                git_st_chk = await asyncio.to_thread(get_git_status, project.workspace_path)
+                dirty_paths = {
+                    line[3:].strip().replace("\\", "/").lstrip("./")
+                    for line in (git_st_chk.get("changed_files") or [])
+                    if len(line) > 3
+                }
                 matching_existing = [
                     p for p in proposals
                     if (not target_set_chk or p.path.lstrip("./") in target_set_chk)
+                    and p.path.replace("\\", "/").lstrip("./") in dirty_paths
                     and (ws_chk / p.path.lstrip("./")).is_file()
                     and (ws_chk / p.path.lstrip("./")).stat().st_size > 0
                 ]
